@@ -1,6 +1,6 @@
 ---
 name: testing-slowloris-defend
-description: Test the slowloris CLI end-to-end, especially the defensive slowloris-defend tool (detect/harden). Use when verifying changes to defense.py or slowloris.py.
+description: Test the slowloris CLI end-to-end, especially the defensive slowloris-defend tool (detect/trend/sprt/advanced/harden). Use when verifying changes to defense.py or slowloris.py.
 ---
 
 # Testing slowloris / slowloris-defend
@@ -27,6 +27,25 @@ JSON/text fixtures in a scratch dir and run the console scripts, asserting on st
   A slowloris footprint = many old, incomplete, slow (low bytes/sec), idle connections from one IP.
 - Prove thresholds are wired by flipping a flag (e.g. `--max-conns`) and showing the same
   input changes verdict. A test that doesn't change result when a flag changes is weak.
+
+### snapshot-sequence detectors: `detect-trend`, `detect-sprt`, `detect-advanced`
+- Input: JSON **array of snapshots**; each snapshot is the same connection array
+  `detect` takes. Optional per-connection `timestamp` enables real time buckets;
+  without it, bucket keys fall back to the snapshot index.
+- Prove catch + quiet cases for each method, not just one attack fixture.
+- `detect-advanced` has three independent layers:
+  - MAD: needs >=3 history samples and >=2 breached features (e.g. zero mad
+    floor + stable baseline makes a 12-connection, slow/idle shift obvious).
+  - entropy: needs >= `--min-new-sources` (default 5) *newly seen* IPs spread
+    over distinct `/24`s; 4 new IPs stay silent at the default. Reuse the same
+    prefix to prove a single-prefix burst is not a finding.
+  - HMM: needs a sustained shift (>=3 consecutive elevated observations);
+    one spike followed by quiet produces no HMM finding.
+- Check all seven knobs in one CLI test: `--z-threshold`, `--mad-floor`,
+  `--bucket-seconds`, `--min-new-sources`, `--entropy-threshold`, `--stay`,
+  `--persist`. Assert JSON + `--report-html` + `--report-prometheus` artifacts.
+- Prometheus renderer must emit paired `# HELP`/`# TYPE` lines for every metric
+  (`snapshots`, `attack_detected`, `findings`, `score`).
 
 ### slowloris-defend harden <nginx|apache|haproxy>
 - Emits config text to stdout (or `--output`). Assert param values appear literally, e.g.

@@ -198,9 +198,89 @@ slowloris-defend detect --input snapshot.json --report detection.json
 ```
 
 It exits non-zero when an attack is detected, so it can gate a monitoring job.
-Thresholds are tunable (`--min-age`, `--slow-bps`, `--max-conns`, `--max-idle`).
-The snapshot is produced by *your* server/LB (access logs, `ss`/`netstat`, or
+Thresholds are tunable (`--min-age`, `--slow-bps`, `--max-conns`, `--max-idle`,
+`--distributed-min-ips`, `--subnet-v4-prefix`, `--subnet-v6-prefix`). The
+snapshot is produced by *your* server/LB (access logs, `ss`/`netstat`, or
 application middleware); the detector never opens connections itself.
+
+Slow clients are also grouped into IPv4 `/24` / IPv6 `/64` subnets: six
+different addresses in one subnet each holding a few incomplete requests are
+flagged as a distributed slowloris even when no single IP crosses its cap.
+Each assessment carries a continuous `risk` (0-100) and `confidence` alongside
+the legacy `score`.
+
+### Detect sustained growth across snapshots
+
+A single snapshot cannot tell a flash crowd from a ramp-up. Feed a JSON **array
+of snapshots** (same shape as `detect --input`, one array element per interval)
+to compare each IP against its own moving baseline:
+
+```bash
+slowloris-defend detect-trend --input snapshots.json --report trend.json \
+    --alpha 0.3 --slack 0.5 --threshold 6 \
+    --report-html trend.html --report-prometheus trend.prom
+```
+
+Internally an EWMA tracks the normal incomplete-request count and a one-sided
+CUSUM accumulates drift above it; noise under `--slack` is ignored, sustained
+growth crosses `--threshold` and exits non-zero. Stable legitimate load stays
+silent.
+
+### Detect with the strongest sequential test (SPRT)
+
+CUSUM needs a hand-picked threshold. `detect-sprt` replaces that with Wald's
+sequential probability ratio test: you set the false-alarm budget `--alpha`, the
+miss budget `--beta`, and the effect size `--lift` (attack rate / normal rate).
+The detector accumulates a log-likelihood ratio per client IP **and** for the
+global count of distinct slow IPs, then crosses an error-rate-derived bound.
+The second channel catches botnets whose sources are spread across many
+subnets, where subnet aggregation and per-IP drift both stay quiet.
+
+```bash
+slowloris-defend detect-sprt --input snapshots.json --report sprt.json \
+    --alpha 0.01 --beta 0.05 --lift 3 --smoothing 0.3 --min-baseline 1 \
+    --report-html sprt.html --report-prometheus sprt.prom
+```
+
+Findings carry `scope` (`ip` or `sources`), `subject`, `baseline`, `latest`,
+`llr`, and `verdict`; the JSON also includes `upper_threshold`. Exit code is 1
+when evidence crosses the bound, so it gates monitoring like the other
+commands. Quiet traffic produces no findings.
+
+### Robust multi-layer detection (`detect-advanced`)
+
+SPRT assumes a stable Poisson baseline. `detect-advanced` combines three
+complementary layers over a snapshot sequence, without requiring a parametric
+arrival distribution:
+
+- **MAD / robust z-score** — per client IP, compares the latest incomplete-count,
+  age, transfer rate and idle time against that IP's own history. Median and
+  median absolute deviation resist outliers; `--z-threshold` (default `3`) and
+  `--mad-floor` (default `1`) control sensitivity. A finding needs at least two
+  breached features, so one noisy metric stays quiet.
+- **Source entropy** — within each timestamp bucket (`--bucket-seconds`, legacy
+  snapshots without timestamps use the snapshot index) and for each subnet
+  prefix, scores how evenly *newly seen* clients are spread across prefixes.
+  `--min-new-sources` (default `5`) and `--entropy-threshold` (default `0.8`)
+  catch a cross-subnet burst even when every individual IP looks harmless.
+- **HMM regime change** — a two-state Hidden Markov Model over the per-snapshot
+  mean robust z-score. `--stay` (default `0.9`) and `--persist` (default `0.9`)
+  set the state-transition probabilities. A single spike is absorbed; a
+  sustained shift into the attack state produces a finding with `start`, `end`,
+  `peak_z` and `mean_z`.
+
+```bash
+slowloris-defend detect-advanced --input snapshots.json --report advanced.json \
+    --z-threshold 3 --mad-floor 1 --bucket-seconds 1 \
+    --min-new-sources 4 --entropy-threshold 0.8 \
+    --stay 0.9 --persist 0.95 \
+    --report-html advanced.html --report-prometheus advanced.prom
+```
+
+Findings carry `method` (`mad`, `entropy`, `hmm`), `subject`, `snapshot`,
+`verdict` and layer-specific `detail`. The JSON also carries `hmm_observations`;
+exit code is 1 if any layer fires. Stable load, single-prefix bursts and
+transient spikes produce no findings.
 
 ### Harden
 
@@ -229,21 +309,28 @@ completed handshake), **UDP/ICMP floods**, and **reflection/amplification**
 slowloris-defend detect-flood --input flows.json --report flood.json
 ```
 
-It classifies each offending flow (`syn_flood`/`udp_flood`/`icmp_flood`/`amplification`)
+It classifies each offending flow (`syn_flood`/`udp_flood`/`icmp_flood`/`amplification`/`distributed_flood`)
 with a severity and exits non-zero when an attack is found. Thresholds are
-tunable (`--syn-pps`, `--udp-pps`, `--icmp-pps`, `--amp-bytes`, `--amp-pps`).
-Flows come from your netflow/sflow/conntrack/`tcpdump` accounting.
+tunable (`--syn-pps`, `--udp-pps`, `--icmp-pps`, `--amp-bytes`, `--amp-pps`,
+`--distributed-total-pps`, `--distributed-min-sources`). Flows from many
+sources that stay individually under a cap are aggregated into a
+`distributed_flood` finding when their combined rate crosses
+`distributed_total_pps`. Flow data comes from your netflow/sflow/conntrack/
+`tcpdump` accounting.
 
 ### Harden the network layer
 
 ```bash
 slowloris-defend harden-net linux-sysctl        # SYN cookies, backlog, rp_filter, ICMP
 slowloris-defend harden-net iptables --syn-rate 25 --udp-rate 100 --icmp-rate 10
+slowloris-defend harden-net nftables --syn-rate 25 --udp-rate 100 --icmp-rate 10
 ```
 
 `linux-sysctl` emits `/etc/sysctl.d` kernel tuning (enables `tcp_syncookies`,
 raises the SYN backlog, drops spoofed/martian packets); `iptables` emits
 rate-limiting rules for SYN/UDP/ICMP plus blocking of amplifier source ports.
+`nftables` emits the equivalent modern `inet` table with a named amplifier-port
+set and connection tracking — prefer it on current kernels.
 
 ### Audit an existing config
 
@@ -260,34 +347,42 @@ slowloris-defend audit haproxy haproxy.cfg --fail-severity medium --report audit
 ```
 
 It exits non-zero when any gap (missing **or** weak) is at least
-`--fail-severity` (default `high`), so it can gate CI/config review. The output
-generated by `harden <server>` is guaranteed to pass `audit <server>` with zero
-gaps.
+`--fail-severity` (default `high`), so it can gate CI/config review. Lines
+whose directive is commented out with `#` count as absent; `#` inside quoted
+values is preserved. The output generated by `harden <server>` is guaranteed to
+pass `audit <server>` with zero gaps.
 
 ### Observability outputs
 
-Both detectors can emit monitoring artifacts alongside (or instead of) the JSON
-report, mirroring the benchmark modes:
+Both detectors, the trend command, `detect-sprt`, and `detect-advanced` can emit
+monitoring artifacts alongside (or instead of) the JSON report, mirroring the
+benchmark modes:
 
 ```bash
 slowloris-defend detect       --input snapshot.json --report-html detect.html \
                               --report-prometheus detect.prom
 slowloris-defend detect-flood --input flows.json    --report-prometheus flood.prom
+slowloris-defend detect-trend --input snapshots.json --report-prometheus trend.prom
+slowloris-defend detect-sprt  --input snapshots.json --report-prometheus sprt.prom
+slowloris-defend detect-advanced --input snapshots.json --report-prometheus advanced.prom
 ```
 
 - `--report-html` — a self-contained HTML report (risk summary + per-IP / per-flow
   table, no external assets).
 - `--report-prometheus` — Prometheus text-exposition metrics
   (`slowloris_defense_attack_detected`, `slowloris_defense_flagged_ips`,
-  `slowloris_defense_ip_score`, `slowloris_defense_flood_by_type`,
-  `slowloris_defense_flood_max_bps`, …) for a node_exporter textfile collector.
+  `slowloris_defense_ip_score`, `slowloris_defense_ip_risk`,
+  `slowloris_defense_distributed_subnets`, `slowloris_defense_flood_by_type`,
+  `slowloris_defense_flood_max_bps`, `slowloris_defense_sprt_log_likelihood`,
+  `slowloris_defense_advanced_score`, …) for a node_exporter textfile
+  collector.
 
 When only `--report-html`/`--report-prometheus` are given (no `--report`), the
 JSON is not echoed to stdout; the non-zero exit-on-detection behaviour is unchanged.
 
 ## Features (v0.6.0)
 
-- **Defensive tooling (`slowloris-defend`)**: server-side `detect` (score connection snapshots for slowloris signatures, CI-gatable exit code) and `harden` (generate nginx/Apache/HAProxy timeout, connection-cap and rate-limit config); plus `detect-flood` (SYN/UDP/ICMP flood + NTP/DNS/memcached amplification detection), `harden-net` (linux-sysctl/iptables kernel & firewall hardening), and `audit` (flag hardening gaps in an existing server config)
+- **Defensive tooling (`slowloris-defend`)**: server-side `detect` (score connection snapshots for slowloris signatures, CI-gatable exit code), `detect-trend` (EWMA + one-sided CUSUM drift detection over a snapshot sequence), `detect-sprt` (Wald SPRT with error-budgeted thresholds and a cross-subnet source-count channel — the strongest single-model detector), `detect-advanced` (MAD/robust z-score + source entropy + HMM regime change — strongest multi-layer detector), and `harden` (generate nginx/Apache/HAProxy timeout, connection-cap and rate-limit config); plus `detect-flood` (SYN/UDP/ICMP flood, amplification, and distributed-source flood detection), `harden-net` (linux-sysctl/iptables/nftables kernel & firewall hardening), and `audit` (flag hardening gaps in an existing server config)
 - **Observability outputs**: `--report-html` (self-contained HTML + SVG chart) and `--report-prometheus` (metrics) for both benchmark modes
 - **Adaptive threshold search**: `--adaptive` closed-loop binary search for the critical concurrency the target tolerates (efficient, CI-gatable via `--min-capacity`)
 - **Resilience benchmark**: `--benchmark` ramps load, probes with legitimate requests, and reports the degradation threshold (JSON + CI exit code)

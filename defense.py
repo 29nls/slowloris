@@ -19,8 +19,11 @@ or manipulate any connection itself.
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import math
 import re
+import statistics
 import sys
 from dataclasses import asdict, dataclass, field
 from enum import Enum
@@ -57,6 +60,9 @@ class ConnectionSample:
     bytes_received: int
     request_complete: bool
     idle_seconds: float
+    # Optional observation time. Legacy snapshots omit it; the advanced
+    # detectors then use the snapshot index as the time bucket.
+    timestamp: float = 0.0
 
     def __post_init__(self) -> None:
         if not self.client_ip:
@@ -67,6 +73,8 @@ class ConnectionSample:
             raise ValueError("bytes_received cannot be negative")
         if self.idle_seconds < 0:
             raise ValueError("idle_seconds cannot be negative")
+        if self.timestamp < 0:
+            raise ValueError("timestamp cannot be negative")
 
     @property
     def bytes_per_second(self) -> float:
@@ -98,10 +106,20 @@ class DetectorConfig:
     # Per-IP suspicious/malicious score cut-offs (see IPAssessment.score).
     suspicious_score: int = 1
     malicious_score: int = 3
+    # Distributed slowloris: many IPs in one prefix, each below the per-IP cap.
+    distributed_min_ips: int = 5
+    subnet_v4_prefix: int = 24
+    subnet_v6_prefix: int = 64
 
     def __post_init__(self) -> None:
         if self.malicious_score < self.suspicious_score:
             raise ValueError("malicious_score must be >= suspicious_score")
+        if self.distributed_min_ips < 2:
+            raise ValueError("distributed_min_ips must be >= 2")
+        if not 0 <= self.subnet_v4_prefix <= 32:
+            raise ValueError("subnet_v4_prefix must be between 0 and 32")
+        if not 0 <= self.subnet_v6_prefix <= 128:
+            raise ValueError("subnet_v6_prefix must be between 0 and 128")
 
 
 @dataclass
@@ -117,6 +135,22 @@ class IPAssessment:
     reasons: list[str] = field(default_factory=list)
     verdict: Verdict = Verdict.OK
     score: int = 0
+    # Continuous, bounded signals alongside the legacy score. ``risk`` blends
+    # concurrency, slow/stalled ratios and connection age; ``confidence`` grows
+    # with sample size so a lone connection never looks certain.
+    risk: float = 0.0
+    confidence: float = 0.0
+
+
+@dataclass
+class SubnetFinding:
+    """Coordinated slow-HTTP footprint spread over many IPs in one prefix."""
+
+    subnet: str
+    distinct_ips: int
+    slow_connections: int
+    threshold_ips: int
+    client_ips: list[str]
 
 
 @dataclass
@@ -128,10 +162,11 @@ class DetectionReport:
     suspicious_ips: list[str]
     malicious_ips: list[str]
     assessments: list[IPAssessment]
+    subnet_findings: list[SubnetFinding] = field(default_factory=list)
 
     @property
     def attack_detected(self) -> bool:
-        return bool(self.malicious_ips)
+        return bool(self.malicious_ips or self.subnet_findings)
 
 
 def _assess_ip(
@@ -150,14 +185,24 @@ def _assess_ip(
             if s.idle_seconds >= config.max_idle_seconds:
                 stalled += 1
 
+    total = len(samples)
     max_age = max((s.age_seconds for s in samples), default=0.0)
     min_rate = min((s.bytes_per_second for s in samples), default=0.0)
+    slow_ratio = slow / total if total else 0.0
+    stalled_ratio = stalled / total if total else 0.0
+    cap = max(config.max_connections_per_ip, 1)
+    share = min(1.0, total / cap)
+    age_share = min(1.0, max_age / max(config.min_age_seconds * 6, 1e-9))
+    risk = min(
+        100.0,
+        100.0 * (0.30 * share + 0.40 * slow_ratio + 0.20 * stalled_ratio + 0.10 * age_share),
+    )
 
     reasons: list[str] = []
     score = 0
-    if len(samples) > config.max_connections_per_ip:
+    if total > config.max_connections_per_ip:
         score += 2
-        reasons.append(f"{len(samples)} concurrent connections (> {config.max_connections_per_ip})")
+        reasons.append(f"{total} concurrent connections (> {config.max_connections_per_ip})")
     if slow:
         score += 2
         reasons.append(f"{slow} slow incomplete request(s)")
@@ -174,7 +219,7 @@ def _assess_ip(
 
     return IPAssessment(
         client_ip=client_ip,
-        total_connections=len(samples),
+        total_connections=total,
         slow_connections=slow,
         stalled_connections=stalled,
         max_age_seconds=max_age,
@@ -182,7 +227,59 @@ def _assess_ip(
         reasons=reasons,
         verdict=verdict,
         score=score,
+        risk=risk,
+        confidence=share,
     )
+
+
+def _subnet_of(ip: str, config: DetectorConfig) -> str:
+    """Normalise a client IP to its grouping prefix; malformed IPs stay whole."""
+    try:
+        address = ipaddress.ip_address(ip)
+        prefix = config.subnet_v4_prefix if address.version == 4 else config.subnet_v6_prefix
+        return str(ipaddress.ip_network(f"{address}/{prefix}", strict=False))
+    except ValueError:
+        prefix = 32 if ":" not in ip else 128
+        try:
+            return str(ipaddress.ip_network(f"{ip}/{prefix}", strict=False))
+        except ValueError:
+            return "unparseable"
+
+
+def _detect_distributed(
+    by_ip: dict[str, list[ConnectionSample]],
+    config: DetectorConfig,
+) -> list[SubnetFinding]:
+    """Find many distinct IPs in one prefix dribbling incomplete requests."""
+    by_subnet: dict[str, dict[str, int]] = {}
+    for ip, samples in by_ip.items():
+        slow = sum(
+            1
+            for s in samples
+            if not s.request_complete
+            and s.age_seconds >= config.min_age_seconds
+            and s.bytes_per_second <= config.slow_bytes_per_second
+        )
+        if slow:
+            by_subnet.setdefault(_subnet_of(ip, config), {})[ip] = slow
+
+    findings: list[SubnetFinding] = []
+    for subnet, ips in by_subnet.items():
+        if len(ips) < config.distributed_min_ips:
+            continue
+        if sum(ips.values()) < config.max_connections_per_ip:
+            continue
+        findings.append(
+            SubnetFinding(
+                subnet=subnet,
+                distinct_ips=len(ips),
+                slow_connections=sum(ips.values()),
+                threshold_ips=config.distributed_min_ips,
+                client_ips=sorted(ips),
+            )
+        )
+    findings.sort(key=lambda f: f.slow_connections, reverse=True)
+    return findings
 
 
 def detect(
@@ -197,7 +294,17 @@ def detect(
         by_ip.setdefault(s.client_ip, []).append(s)
 
     assessments = [_assess_ip(ip, ip_samples, config) for ip, ip_samples in by_ip.items()]
-    assessments.sort(key=lambda a: a.score, reverse=True)
+    subnet_findings = _detect_distributed(by_ip, config)
+    by_assessment = {a.client_ip: a for a in assessments}
+    for finding in subnet_findings:
+        for ip in finding.client_ips:
+            assessment = by_assessment[ip]
+            assessment.reasons.append(
+                f"distributed slowloris from {finding.subnet} ({finding.distinct_ips} IPs)"
+            )
+            assessment.verdict = Verdict.MALICIOUS
+
+    assessments.sort(key=lambda a: (a.score, a.risk), reverse=True)
 
     suspicious = [a.client_ip for a in assessments if a.verdict is Verdict.SUSPICIOUS]
     malicious = [a.client_ip for a in assessments if a.verdict is Verdict.MALICIOUS]
@@ -208,6 +315,7 @@ def detect(
         suspicious_ips=suspicious,
         malicious_ips=malicious,
         assessments=assessments,
+        subnet_findings=subnet_findings,
     )
 
 
@@ -233,6 +341,7 @@ def load_samples(raw: str) -> list[ConnectionSample]:
                     bytes_received=int(item["bytes_received"]),
                     request_complete=bool(item["request_complete"]),
                     idle_seconds=float(item["idle_seconds"]),
+                    timestamp=float(item.get("timestamp", 0.0)),
                 )
             )
         except KeyError as exc:
@@ -249,6 +358,506 @@ def report_to_dict(report: DetectionReport) -> dict[str, object]:
         "suspicious_ips": report.suspicious_ips,
         "malicious_ips": report.malicious_ips,
         "assessments": [{**asdict(a), "verdict": a.verdict.value} for a in report.assessments],
+        "subnet_findings": [asdict(f) for f in report.subnet_findings],
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Timeline detector: EWMA baseline + one-sided CUSUM drift
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class TrendConfig:
+    """Change-detection thresholds for a sequence of connection snapshots."""
+
+    alpha: float = 0.3  # EWMA weight for the newest observation
+    slack: float = 0.5  # tolerated drift per snapshot, suppresses noise
+    threshold: float = 6.0  # accumulated drift that confirms an attack
+
+    def __post_init__(self) -> None:
+        if not 0 < self.alpha <= 1:
+            raise ValueError("alpha must be in (0, 1]")
+        if self.slack < 0:
+            raise ValueError("slack cannot be negative")
+        if self.threshold <= 0:
+            raise ValueError("threshold must be positive")
+
+
+@dataclass
+class TrendFinding:
+    """Sustained deviation of an IP's incomplete-connection count."""
+
+    client_ip: str
+    baseline: float
+    latest: float
+    cusum: float
+    verdict: Verdict
+
+
+@dataclass
+class TrendReport:
+    """Result of analysing a sequence of snapshots."""
+
+    snapshots: int
+    findings: list[TrendFinding]
+
+    @property
+    def attack_detected(self) -> bool:
+        return any(f.verdict is Verdict.MALICIOUS for f in self.findings)
+
+
+def detect_trend(
+    snapshots: list[list[ConnectionSample]],
+    config: TrendConfig | None = None,
+) -> TrendReport:
+    """Flag IPs whose incomplete-connection count drifts above their baseline.
+
+    Unlike a single-snapshot verdict, this adapts to each client's normal
+    concurrency: a legitimate client ramping from 5 to 15 connections is
+    treated differently from one that suddenly holds 100.
+    """
+    config = config or TrendConfig()
+    state: dict[str, tuple[float, float]] = {}  # ip -> (ewma baseline, cusum)
+    latest: dict[str, float] = {}
+
+    for snapshot in snapshots:
+        counts: dict[str, float] = {}
+        for sample in snapshot:
+            if not sample.request_complete:
+                counts[sample.client_ip] = counts.get(sample.client_ip, 0.0) + 1.0
+        for ip in set(state) | set(counts):
+            count = counts.get(ip, 0.0)
+            latest[ip] = count
+            if ip not in state:
+                state[ip] = (count, 0.0)
+                continue
+            baseline, cusum = state[ip]
+            drift = max(0.0, cusum + count - baseline - config.slack)
+            state[ip] = (config.alpha * count + (1 - config.alpha) * baseline, drift)
+
+    findings: list[TrendFinding] = []
+    for ip, (baseline, cusum) in state.items():
+        if cusum >= config.threshold:
+            verdict = Verdict.MALICIOUS
+        elif cusum >= config.threshold / 2:
+            verdict = Verdict.SUSPICIOUS
+        else:
+            continue
+        findings.append(
+            TrendFinding(
+                client_ip=ip,
+                baseline=baseline,
+                latest=latest[ip],
+                cusum=cusum,
+                verdict=verdict,
+            )
+        )
+    findings.sort(key=lambda f: f.cusum, reverse=True)
+    return TrendReport(snapshots=len(snapshots), findings=findings)
+
+
+def trend_report_to_dict(report: TrendReport) -> dict[str, object]:
+    """Serialise a ``TrendReport`` to plain JSON-compatible data."""
+    return {
+        "snapshots": report.snapshots,
+        "attack_detected": report.attack_detected,
+        "findings": [{**asdict(f), "verdict": f.verdict.value} for f in report.findings],
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Sequential probability ratio test (Wald): strongest sequential detector here
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class SprtConfig:
+    """Error budgets and effect size for a Poisson sequential likelihood test.
+
+    ``alpha`` bounds false alarms, ``beta`` bounds missed detections, and
+    ``lift`` is the attack-to-normal rate ratio the test looks for.
+    """
+
+    alpha: float = 0.01
+    beta: float = 0.05
+    lift: float = 3.0
+    smoothing: float = 0.3
+    min_baseline: float = 1.0
+
+    def __post_init__(self) -> None:
+        if not 0 < self.alpha < 1:
+            raise ValueError("alpha must be in (0, 1)")
+        if not 0 < self.beta < 1:
+            raise ValueError("beta must be in (0, 1)")
+        if self.alpha + self.beta >= 1:
+            raise ValueError("alpha + beta must be < 1")
+        if self.lift <= 1:
+            raise ValueError("lift must be > 1")
+        if not 0 < self.smoothing <= 1:
+            raise ValueError("smoothing must be in (0, 1]")
+        if self.min_baseline <= 0:
+            raise ValueError("min_baseline must be positive")
+
+    @property
+    def upper(self) -> float:
+        return math.log((1 - self.beta) / self.alpha)
+
+    @property
+    def lower(self) -> float:
+        return math.log(self.beta / (1 - self.alpha))
+
+
+@dataclass
+class SprtFinding:
+    """A subject whose accumulated evidence crossed the upper bound."""
+
+    scope: str  # "ip" or "sources" (distinct slow IPs across all subnets)
+    subject: str  # client IP, or "*" for the global source-count channel
+    baseline: float
+    latest: float
+    llr: float
+    verdict: Verdict
+
+
+@dataclass
+class SprtReport:
+    snapshots: int
+    findings: list[SprtFinding]
+    upper_threshold: float
+
+    @property
+    def attack_detected(self) -> bool:
+        return bool(self.findings)
+
+
+@dataclass
+class _SprtState:
+    baseline: float
+    llr: float = 0.0
+    flagged: bool = False
+
+
+def _sprt_update(
+    state: _SprtState,
+    count: float,
+    scope: str,
+    subject: str,
+    config: SprtConfig,
+    findings: list[SprtFinding],
+) -> None:
+    """Accumulate one Poisson log-likelihood-ratio observation."""
+    state.llr += count * math.log(config.lift) - (config.lift - 1) * state.baseline
+    if state.llr >= config.upper and not state.flagged:
+        state.flagged = True
+        findings.append(
+            SprtFinding(
+                scope=scope,
+                subject=subject,
+                baseline=state.baseline,
+                latest=count,
+                llr=state.llr,
+                verdict=Verdict.MALICIOUS,
+            )
+        )
+    elif state.llr <= config.lower:
+        state.llr = 0.0  # H0 accepted; start a fresh sequential test
+    state.baseline = config.smoothing * count + (1 - config.smoothing) * state.baseline
+
+
+def detect_sprt(
+    snapshots: list[list[ConnectionSample]],
+    config: SprtConfig | None = None,
+) -> SprtReport:
+    """Detect drift with a sequential probability ratio test.
+
+    Two channels run in parallel: per-IP incomplete-connection counts, and the
+    global count of distinct slow IPs. The second channel catches botnets whose
+    sources are spread across many subnets — a case subnet aggregation misses.
+    """
+    config = config or SprtConfig()
+    ip_state: dict[str, _SprtState] = {}
+    sources: _SprtState | None = None
+    findings: list[SprtFinding] = []
+
+    for snapshot in snapshots:
+        counts: dict[str, float] = {}
+        for sample in snapshot:
+            if not sample.request_complete:
+                counts[sample.client_ip] = counts.get(sample.client_ip, 0.0) + 1.0
+
+        if sources is None:
+            sources = _SprtState(max(float(len(counts)), config.min_baseline))
+        else:
+            _sprt_update(sources, float(len(counts)), "sources", "*", config, findings)
+
+        for ip in set(ip_state) | set(counts):
+            count = counts.get(ip, 0.0)
+            if ip not in ip_state:
+                ip_state[ip] = _SprtState(max(count, config.min_baseline))
+            else:
+                _sprt_update(ip_state[ip], count, "ip", ip, config, findings)
+
+    findings.sort(key=lambda f: f.llr, reverse=True)
+    return SprtReport(len(snapshots), findings, config.upper)
+
+
+def sprt_report_to_dict(report: SprtReport) -> dict[str, object]:
+    """Serialise a ``SprtReport`` to plain JSON-compatible data."""
+    return {
+        "snapshots": report.snapshots,
+        "attack_detected": report.attack_detected,
+        "upper_threshold": report.upper_threshold,
+        "findings": [{**asdict(f), "verdict": f.verdict.value} for f in report.findings],
+    }
+
+
+# --------------------------------------------------------------------------- #
+# Advanced detectors: robust MAD z-scores, source entropy, and a 2-state HMM
+# --------------------------------------------------------------------------- #
+
+_ADVANCED_FEATURES = ("incomplete", "age", "slowness", "idle")
+
+
+@dataclass(frozen=True)
+class AdvancedConfig:
+    """Tunables for the three deferred advanced detection layers."""
+
+    z_threshold: float = 3.0
+    mad_floor: float = 1.0
+    bucket_seconds: float = 1.0
+    min_new_sources: int = 5
+    entropy_threshold: float = 0.8
+    stay: float = 0.9
+    persist: float = 0.9
+
+    def __post_init__(self) -> None:
+        if self.z_threshold <= 0:
+            raise ValueError("z_threshold must be positive")
+        if self.mad_floor <= 0:
+            raise ValueError("mad_floor must be positive")
+        if self.bucket_seconds <= 0:
+            raise ValueError("bucket_seconds must be positive")
+        if self.min_new_sources < 2:
+            raise ValueError("min_new_sources must be >= 2")
+        if not 0 < self.entropy_threshold <= 1:
+            raise ValueError("entropy_threshold must be in (0, 1]")
+        if not 0 < self.stay < 1:
+            raise ValueError("stay must be in (0, 1)")
+        if not 0 < self.persist < 1:
+            raise ValueError("persist must be in (0, 1)")
+
+
+@dataclass
+class AdvancedFinding:
+    """One finding from a MAD, entropy, or HMM layer."""
+
+    method: str  # "mad", "entropy", or "hmm"
+    subject: str
+    snapshot: int
+    detail: dict[str, object]
+    verdict: Verdict = Verdict.MALICIOUS
+
+
+@dataclass
+class AdvancedReport:
+    snapshots: int
+    findings: list[AdvancedFinding]
+    hmm_observations: list[float]
+
+    @property
+    def attack_detected(self) -> bool:
+        return bool(self.findings)
+
+
+def _ip_prefix(ip: str) -> str:
+    """Stable grouping key for source-entropy measurement."""
+    try:
+        address = ipaddress.ip_address(ip)
+    except ValueError:
+        return ip
+    prefix = 24 if address.version == 4 else 64
+    return str(ipaddress.ip_network(f"{address}/{prefix}", strict=False))
+
+
+def _normalized_entropy(labels: list[str]) -> float:
+    """Shannon entropy of label frequencies, normalised to 0..1."""
+    counts: dict[str, int] = {}
+    for label in labels:
+        counts[label] = counts.get(label, 0) + 1
+    if len(labels) < 2 or len(counts) < 2:
+        return 0.0
+    total = len(labels)
+    entropy = -sum((n / total) * math.log(n / total) for n in counts.values())
+    return entropy / math.log(len(counts))
+
+
+def _feature_vector(snapshot: list[ConnectionSample], ip: str) -> tuple[float, ...]:
+    subset = [s for s in snapshot if s.client_ip == ip]
+    size = len(subset)
+    return (
+        float(sum(not s.request_complete for s in subset)),
+        sum(s.age_seconds for s in subset) / size,
+        sum(-s.bytes_per_second for s in subset) / size,
+        sum(s.idle_seconds for s in subset) / size,
+    )
+
+
+def _mad_z(value: float, history: list[float], floor: float) -> float:
+    """Robust z-score: median/MAD instead of mean/stddev."""
+    median = statistics.median(history)
+    mad = statistics.median([abs(item - median) for item in history])
+    return 0.6745 * (value - median) / max(mad, floor)
+
+
+def _viterbi_states(observations: list[float], config: AdvancedConfig) -> list[int]:
+    """Most likely normal(0)/attack(1) state path for the observations."""
+    if not observations:
+        return []
+    sigma = config.z_threshold / 2
+    attack_mean = 1.5 * config.z_threshold
+
+    def emission(value: float, mean: float) -> float:
+        return -0.5 * ((value - mean) / sigma) ** 2
+
+    delta = [
+        math.log(0.99) + emission(observations[0], 0.0),
+        math.log(0.01) + emission(observations[0], attack_mean),
+    ]
+    back: list[list[int]] = []
+    for value in observations[1:]:
+        stay_normal = delta[0] + math.log(config.stay)
+        switch_to_attack = delta[0] + math.log(1 - config.stay)
+        switch_to_normal = delta[1] + math.log(1 - config.persist)
+        stay_attack = delta[1] + math.log(config.persist)
+        normal = max(stay_normal, switch_to_normal)
+        attack = max(switch_to_attack, stay_attack)
+        back.append(
+            [
+                0 if stay_normal >= switch_to_normal else 1,
+                0 if switch_to_attack >= stay_attack else 1,
+            ]
+        )
+        delta = [normal + emission(value, 0.0), attack + emission(value, attack_mean)]
+
+    states = [1 if delta[1] >= delta[0] else 0]
+    for parents in reversed(back):
+        states.append(parents[states[-1]])
+    states.reverse()
+    return states
+
+
+def detect_advanced(
+    snapshots: list[list[ConnectionSample]],
+    config: AdvancedConfig | None = None,
+) -> AdvancedReport:
+    """Run all three deferred layers over a sequence of snapshots.
+
+    MAD z-scores use each IP's own median/MAD history, so a single outlier
+    snapshot cannot inflate the baseline. Source entropy flags a burst of new
+    IPs spread across many prefixes in one time bucket. The HMM smooths the
+    MAD evidence into contiguous regime states with fixed emission means.
+    """
+    config = config or AdvancedConfig()
+    findings: list[AdvancedFinding] = []
+    histories: dict[str, list[tuple[float, ...]]] = {}
+    seen_ips: set[str] = set()
+    observations: list[float] = []
+
+    for index, snapshot in enumerate(snapshots):
+        vectors = {ip: _feature_vector(snapshot, ip) for ip in {s.client_ip for s in snapshot}}
+        max_z = 0.0
+        if index >= 3:
+            for ip, vector in vectors.items():
+                history = histories.get(ip)
+                if not history or len(history) < 3:
+                    continue
+                z_scores = {
+                    name: _mad_z(vector[i], [h[i] for h in history], config.mad_floor)
+                    for i, name in enumerate(_ADVANCED_FEATURES)
+                }
+                max_z = max(max_z, max(z_scores.values()))
+                breached = [name for name, z in z_scores.items() if z >= config.z_threshold]
+                if len(breached) >= 2:
+                    findings.append(
+                        AdvancedFinding(
+                            method="mad",
+                            subject=ip,
+                            snapshot=index,
+                            detail={
+                                "features": {name: round(z_scores[name], 2) for name in breached},
+                                "max_z": round(max(z_scores.values()), 2),
+                            },
+                        )
+                    )
+        for ip, vector in vectors.items():
+            histories.setdefault(ip, []).append(vector)
+        observations.append(max_z)
+
+        has_timestamps = any(s.timestamp > 0 for s in snapshot)
+        buckets: dict[int, list[ConnectionSample]] = {}
+        for sample in snapshot:
+            key = int(sample.timestamp // config.bucket_seconds) if has_timestamps else index
+            buckets.setdefault(key, []).append(sample)
+
+        for bucket, samples in buckets.items():
+            fresh = [s for s in samples if s.client_ip not in seen_ips]
+            unique_fresh = {s.client_ip: s for s in fresh}
+            if index > 0 and len(unique_fresh) >= config.min_new_sources:
+                prefixes = [_ip_prefix(s.client_ip) for s in unique_fresh.values()]
+                entropy = _normalized_entropy(prefixes)
+                if entropy >= config.entropy_threshold:
+                    findings.append(
+                        AdvancedFinding(
+                            method="entropy",
+                            subject=f"bucket:{bucket}",
+                            snapshot=index,
+                            detail={
+                                "new_sources": len(unique_fresh),
+                                "distinct_prefixes": len(set(prefixes)),
+                                "entropy": round(entropy, 3),
+                            },
+                        )
+                    )
+        seen_ips.update(sample.client_ip for sample in snapshot)
+
+    states = _viterbi_states(observations, config)
+    start = 0
+    while start < len(states):
+        if states[start] == 0:
+            start += 1
+            continue
+        end = start
+        while end + 1 < len(states) and states[end + 1] == 1:
+            end += 1
+        run = observations[start : end + 1]
+        if max(run) >= config.z_threshold / 2:
+            findings.append(
+                AdvancedFinding(
+                    method="hmm",
+                    subject=f"snapshots:{start}-{end}",
+                    snapshot=start,
+                    detail={
+                        "start": start,
+                        "end": end,
+                        "peak_z": round(max(run), 2),
+                        "mean_z": round(sum(run) / len(run), 2),
+                    },
+                )
+            )
+        start = end + 1
+
+    findings.sort(key=lambda f: (f.snapshot, f.method, f.subject))
+    return AdvancedReport(len(snapshots), findings, observations)
+
+
+def advanced_report_to_dict(report: AdvancedReport) -> dict[str, object]:
+    """Serialise an ``AdvancedReport`` to plain JSON-compatible data."""
+    return {
+        "snapshots": report.snapshots,
+        "attack_detected": report.attack_detected,
+        "hmm_observations": [round(value, 2) for value in report.hmm_observations],
+        "findings": [{**asdict(f), "verdict": f.verdict.value} for f in report.findings],
     }
 
 
@@ -379,6 +988,7 @@ class AttackType(str, Enum):
     UDP_FLOOD = "udp_flood"
     ICMP_FLOOD = "icmp_flood"
     AMPLIFICATION = "amplification"
+    DISTRIBUTED = "distributed_flood"
 
 
 @dataclass(frozen=True)
@@ -435,11 +1045,23 @@ class FloodDetectorConfig:
     # large (and above amplification_min_pps) is treated as reflected traffic.
     amplification_min_avg_bytes: float = 400.0
     amplification_min_pps: float = 50.0
+    # Distributed floods: total rate across many sources, each below the
+    # single-flow threshold above.
+    distributed_total_pps: float = 2000.0
+    distributed_min_sources: int = 4
 
     def __post_init__(self) -> None:
-        for name in ("syn_pps", "udp_pps", "icmp_pps", "amplification_min_pps"):
+        for name in (
+            "syn_pps",
+            "udp_pps",
+            "icmp_pps",
+            "amplification_min_pps",
+            "distributed_total_pps",
+        ):
             if getattr(self, name) <= 0:
                 raise ValueError(f"{name} must be positive")
+        if self.distributed_min_sources < 2:
+            raise ValueError("distributed_min_sources must be >= 2")
 
 
 @dataclass
@@ -552,6 +1174,52 @@ def _classify_flow(flow: NetworkFlow, config: FloodDetectorConfig) -> FloodFindi
     return None
 
 
+def _detect_distributed_floods(
+    flows: list[NetworkFlow],
+    config: FloodDetectorConfig,
+    classified: list[FloodFinding],
+) -> list[FloodFinding]:
+    """Catch floods split across many sources so each flow stays under a cap."""
+    flagged_ips = {f.src_ip for f in classified}
+    buckets: dict[tuple[str, bool], list[NetworkFlow]] = {}
+    for flow in flows:
+        if flow.src_ip in flagged_ips or flow.protocol not in {"tcp", "udp", "icmp"}:
+            continue
+        key = (flow.protocol, flow.syn_only if flow.protocol == "tcp" else False)
+        buckets.setdefault(key, []).append(flow)
+
+    findings: list[FloodFinding] = []
+    for (protocol, syn_only), group in buckets.items():
+        sources = {flow.src_ip for flow in group}
+        total_pps = sum(flow.packets_per_second for flow in group)
+        if len(sources) < config.distributed_min_sources:
+            continue
+        if total_pps < config.distributed_total_pps:
+            continue
+        total_packets = sum(flow.packets for flow in group)
+        findings.append(
+            FloodFinding(
+                attack_type=AttackType.DISTRIBUTED,
+                protocol=protocol,
+                src_ip=f"{len(sources)} sources",
+                src_port=0,
+                dst_port=0,
+                packets_per_second=total_pps,
+                bits_per_second=sum(flow.bits_per_second for flow in group),
+                avg_packet_bytes=(
+                    sum(flow.bytes for flow in group) / total_packets if total_packets else 0.0
+                ),
+                severity=_severity(total_pps / config.distributed_total_pps),
+                detail=(
+                    f"distributed {protocol} flood: {total_pps:.0f} pkt/s from "
+                    f"{len(sources)} sources" + (" (SYN only)" if syn_only else "")
+                ),
+            )
+        )
+    findings.sort(key=lambda f: f.bits_per_second, reverse=True)
+    return findings
+
+
 def detect_floods(
     flows: list[NetworkFlow],
     config: FloodDetectorConfig | None = None,
@@ -559,6 +1227,7 @@ def detect_floods(
     """Classify a network-flow snapshot for volumetric / amplification attacks."""
     config = config or FloodDetectorConfig()
     findings = [f for f in (_classify_flow(flow, config) for flow in flows) if f is not None]
+    findings.extend(_detect_distributed_floods(flows, config, findings))
     findings.sort(key=lambda f: f.bits_per_second, reverse=True)
     return FloodReport(total_flows=len(flows), findings=findings)
 
@@ -666,9 +1335,37 @@ iptables -A INPUT -p udp -m multiport --sports 19,123,1900,11211 -j DROP
 """
 
 
+def _nftables_config(p: NetworkMitigationParams) -> str:
+    return f"""# nftables hardening against SYN/UDP/ICMP floods (modern netfilter replacement).
+# Apply with: nft -f this-file
+table inet slowloris_filter {{
+    set amp_ports {{
+        type inet_service
+        elements = {{ 19, 123, 1900, 11211 }}
+    }}
+    chain input {{
+        type filter hook input priority filter; policy accept;
+        ct state invalid drop
+        # Block known amplifier source ports before generic UDP handling.
+        udp sport @amp_ports drop
+        tcp flags syn limit rate {p.syn_rate_per_second}/second \\
+            burst {p.syn_rate_per_second * 2} packets accept
+        tcp flags syn drop
+        udp limit rate {p.udp_rate_per_second}/second \\
+            burst {p.udp_rate_per_second * 2} packets accept
+        udp drop
+        icmp type echo-request limit rate {p.icmp_rate_per_second}/second \\
+            burst {p.icmp_rate_per_second * 2} packets accept
+        icmp type echo-request drop
+    }}
+}}
+"""
+
+
 _NET_GENERATORS = {
     "linux-sysctl": _sysctl_config,
     "iptables": _iptables_config,
+    "nftables": _nftables_config,
 }
 
 SUPPORTED_NET_TARGETS = tuple(_NET_GENERATORS)
@@ -733,11 +1430,98 @@ def render_detection_prometheus(report: DetectionReport) -> str:
         f'slowloris_defense_flagged_ips{{verdict="malicious"}} {len(report.malicious_ips)}',
         "# HELP slowloris_defense_ip_score Risk score per client IP",
         "# TYPE slowloris_defense_ip_score gauge",
+        "# HELP slowloris_defense_ip_risk Continuous risk (0-100) per client IP",
+        "# TYPE slowloris_defense_ip_risk gauge",
+        "# HELP slowloris_defense_distributed_subnets Subnets with a distributed footprint",
+        "# TYPE slowloris_defense_distributed_subnets gauge",
+        f"slowloris_defense_distributed_subnets {len(report.subnet_findings)}",
     ]
     for a in report.assessments:
         ip = _prom_escape(a.client_ip)
         lines.append(
             f'slowloris_defense_ip_score{{ip="{ip}",verdict="{a.verdict.value}"}} {a.score}'
+        )
+        lines.append(
+            f'slowloris_defense_ip_risk{{ip="{ip}",verdict="{a.verdict.value}"}} {a.risk:.2f}'
+        )
+    return "\n".join(lines) + "\n"
+
+
+def render_trend_prometheus(report: TrendReport) -> str:
+    """Render a ``TrendReport`` as Prometheus text-exposition metrics."""
+    lines = [
+        "# HELP slowloris_defense_trend_snapshots Number of analysed snapshots",
+        "# TYPE slowloris_defense_trend_snapshots gauge",
+        f"slowloris_defense_trend_snapshots {report.snapshots}",
+        "# HELP slowloris_defense_trend_attack_detected 1 if sustained drift was found",
+        "# TYPE slowloris_defense_trend_attack_detected gauge",
+        f"slowloris_defense_trend_attack_detected {int(report.attack_detected)}",
+        "# HELP slowloris_defense_trend_findings IPs above the drift threshold",
+        "# TYPE slowloris_defense_trend_findings gauge",
+        f"slowloris_defense_trend_findings {len(report.findings)}",
+        "# HELP slowloris_defense_trend_cusum Accumulated drift per client IP",
+        "# TYPE slowloris_defense_trend_cusum gauge",
+    ]
+    for f in report.findings:
+        ip = _prom_escape(f.client_ip)
+        lines.append(
+            f'slowloris_defense_trend_cusum{{ip="{ip}",verdict="{f.verdict.value}"}} {f.cusum:.2f}'
+        )
+    return "\n".join(lines) + "\n"
+
+
+def render_sprt_prometheus(report: SprtReport) -> str:
+    """Render a ``SprtReport`` as Prometheus text-exposition metrics."""
+    lines = [
+        "# HELP slowloris_defense_sprt_snapshots Number of analysed snapshots",
+        "# TYPE slowloris_defense_sprt_snapshots gauge",
+        f"slowloris_defense_sprt_snapshots {report.snapshots}",
+        "# HELP slowloris_defense_sprt_attack_detected 1 if evidence crossed the bound",
+        "# TYPE slowloris_defense_sprt_attack_detected gauge",
+        f"slowloris_defense_sprt_attack_detected {int(report.attack_detected)}",
+        "# HELP slowloris_defense_sprt_findings Subjects that crossed the bound",
+        "# TYPE slowloris_defense_sprt_findings gauge",
+        f"slowloris_defense_sprt_findings {len(report.findings)}",
+        "# HELP slowloris_defense_sprt_upper_threshold Decision bound in log-likelihood units",
+        "# TYPE slowloris_defense_sprt_upper_threshold gauge",
+        f"slowloris_defense_sprt_upper_threshold {report.upper_threshold:.2f}",
+        "# HELP slowloris_defense_sprt_log_likelihood Accumulated evidence per subject",
+        "# TYPE slowloris_defense_sprt_log_likelihood gauge",
+    ]
+    for f in report.findings:
+        scope = _prom_escape(f.scope)
+        subject = _prom_escape(f.subject)
+        lines.append(
+            f'slowloris_defense_sprt_log_likelihood{{scope="{scope}",'
+            f'subject="{subject}",verdict="{f.verdict.value}"}} {f.llr:.2f}'
+        )
+    return "\n".join(lines) + "\n"
+
+
+def render_advanced_prometheus(report: AdvancedReport) -> str:
+    """Render an ``AdvancedReport`` as Prometheus text-exposition metrics."""
+    lines = [
+        "# HELP slowloris_defense_advanced_snapshots Number of analysed snapshots",
+        "# TYPE slowloris_defense_advanced_snapshots gauge",
+        f"slowloris_defense_advanced_snapshots {report.snapshots}",
+        "# HELP slowloris_defense_advanced_attack_detected 1 if any advanced layer fired",
+        "# TYPE slowloris_defense_advanced_attack_detected gauge",
+        f"slowloris_defense_advanced_attack_detected {int(report.attack_detected)}",
+        "# HELP slowloris_defense_advanced_findings Findings from all advanced layers",
+        "# TYPE slowloris_defense_advanced_findings gauge",
+        f"slowloris_defense_advanced_findings {len(report.findings)}",
+        "# HELP slowloris_defense_advanced_score Evidence score per finding",
+        "# TYPE slowloris_defense_advanced_score gauge",
+    ]
+    for f in report.findings:
+        detail = f.detail
+        raw_score = detail.get("max_z", detail.get("entropy", detail.get("peak_z", 0.0)))
+        score = float(raw_score) if isinstance(raw_score, (int, float)) else 0.0
+        method = _prom_escape(f.method)
+        subject = _prom_escape(f.subject)
+        lines.append(
+            f'slowloris_defense_advanced_score{{method="{method}",'
+            f'subject="{subject}",verdict="{f.verdict.value}"}} {score:.2f}'
         )
     return "\n".join(lines) + "\n"
 
@@ -796,21 +1580,91 @@ def render_detection_html(report: DetectionReport) -> str:
         rows.append(
             f"<tr><td>{escape(a.client_ip)}</td>"
             f'<td class="{a.verdict.value}">{a.verdict.value}</td>'
-            f"<td>{a.score}</td><td>{a.total_connections}</td>"
+            f"<td>{a.score}</td><td>{a.risk:.0f}</td><td>{a.total_connections}</td>"
             f"<td>{a.slow_connections}</td><td>{a.stalled_connections}</td>"
             f"<td>{reasons}</td></tr>"
         )
+    subnet_rows = "".join(
+        f"<li><b>{escape(f.subnet)}</b>: {f.distinct_ips} IPs, {f.slow_connections} slow "
+        f"incomplete connections</li>"
+        for f in report.subnet_findings
+    )
+    subnet_html = f"<h2>Distributed footprints</h2><ul>{subnet_rows}</ul>" if subnet_rows else ""
     body = (
         f'<p>Overall risk: <span class="{risk}">{risk}</span></p>'
         f"<ul><li><b>Connections</b>: {report.total_connections}</li>"
         f"<li><b>Distinct IPs</b>: {report.total_ips}</li>"
         f"<li><b>Suspicious</b>: {len(report.suspicious_ips)}</li>"
         f"<li><b>Malicious</b>: {len(report.malicious_ips)}</li></ul>"
-        "<table><tr><th>Client IP</th><th>Verdict</th><th>Score</th>"
+        f"{subnet_html}"
+        "<table><tr><th>Client IP</th><th>Verdict</th><th>Score</th><th>Risk</th>"
         "<th>Conns</th><th>Slow</th><th>Stalled</th><th>Reasons</th></tr>"
         f"{''.join(rows)}</table>"
     )
     return _html_page("Slow-HTTP detection report", body)
+
+
+def render_trend_html(report: TrendReport) -> str:
+    """Render a self-contained HTML report for a ``TrendReport``."""
+    risk = "critical" if report.attack_detected else ("elevated" if report.findings else "ok")
+    rows = "".join(
+        f"<tr><td>{escape(f.client_ip)}</td>"
+        f'<td class="{f.verdict.value}">{f.verdict.value}</td>'
+        f"<td>{f.baseline:.1f}</td><td>{f.latest:.0f}</td><td>{f.cusum:.2f}</td></tr>"
+        for f in report.findings
+    )
+    body = (
+        f'<p>Overall risk: <span class="{risk}">{risk}</span></p>'
+        f"<ul><li><b>Snapshots</b>: {report.snapshots}</li>"
+        f"<li><b>Findings</b>: {len(report.findings)}</li></ul>"
+        "<table><tr><th>Client IP</th><th>Verdict</th><th>Baseline</th>"
+        "<th>Latest</th><th>CUSUM</th></tr>"
+        f"{rows}</table>"
+    )
+    return _html_page("Slow-HTTP trend detection report", body)
+
+
+def render_sprt_html(report: SprtReport) -> str:
+    """Render a self-contained HTML report for a ``SprtReport``."""
+    risk = "critical" if report.attack_detected else "ok"
+    rows = "".join(
+        f"<tr><td>{escape(f.scope)}</td><td>{escape(f.subject)}</td>"
+        f'<td class="{f.verdict.value}">{f.verdict.value}</td>'
+        f"<td>{f.baseline:.1f}</td><td>{f.latest:.0f}</td><td>{f.llr:.2f}</td></tr>"
+        for f in report.findings
+    )
+    body = (
+        f'<p>Overall risk: <span class="{risk}">{risk}</span></p>'
+        f"<ul><li><b>Snapshots</b>: {report.snapshots}</li>"
+        f"<li><b>Upper bound</b>: {report.upper_threshold:.2f}</li>"
+        f"<li><b>Findings</b>: {len(report.findings)}</li></ul>"
+        "<table><tr><th>Scope</th><th>Subject</th><th>Verdict</th>"
+        "<th>Baseline</th><th>Latest</th><th>LLR</th></tr>"
+        f"{rows}</table>"
+    )
+    return _html_page("Sequential likelihood detection report", body)
+
+
+def render_advanced_html(report: AdvancedReport) -> str:
+    """Render a self-contained HTML report for an ``AdvancedReport``."""
+    risk = "critical" if report.attack_detected else "ok"
+    rows = "".join(
+        f"<tr><td>{escape(f.method)}</td><td>{escape(f.subject)}</td>"
+        f"<td>{f.snapshot}</td><td>{escape(json.dumps(f.detail, sort_keys=True))}</td>"
+        f'<td class="{f.verdict.value}">{f.verdict.value}</td></tr>'
+        for f in report.findings
+    )
+    body = (
+        f'<p>Overall risk: <span class="{risk}">{risk}</span></p>'
+        f"<ul><li><b>Snapshots</b>: {report.snapshots}</li>"
+        f"<li><b>Findings</b>: {len(report.findings)}</li>"
+        f"<li><b>HMM observations</b>: "
+        f"{', '.join(f'{value:.2f}' for value in report.hmm_observations)}</li></ul>"
+        "<table><tr><th>Method</th><th>Subject</th><th>Snapshot</th>"
+        "<th>Detail</th><th>Verdict</th></tr>"
+        f"{rows}</table>"
+    )
+    return _html_page("Advanced detection report", body)
 
 
 def render_flood_html(report: FloodReport) -> str:
@@ -854,6 +1708,28 @@ def _parse_duration(token: str, unit_default: str) -> float | None:
     if not match:
         return None
     return int(match.group(1)) * _DURATION_UNITS[match.group(2) or unit_default]
+
+
+def _strip_config_comments(text: str) -> str:
+    """Drop `#` comments so a documented-out directive never counts as active."""
+    lines: list[str] = []
+    for line in text.splitlines():
+        quote: str | None = None
+        kept: list[str] = []
+        for char in line:
+            if quote:
+                kept.append(char)
+                if char == quote:
+                    quote = None
+            elif char in "\"'":
+                quote = char
+                kept.append(char)
+            elif char == "#":
+                break
+            else:
+                kept.append(char)
+        lines.append("".join(kept))
+    return "\n".join(lines)
 
 
 @dataclass(frozen=True)
@@ -1121,7 +1997,8 @@ def audit_config(server: str, config_text: str) -> AuditReport:
             f"unsupported server {server!r}; choose from {list(_AUDIT_CHECKS)}"
         ) from None
 
-    findings = [_evaluate_check(c, config_text) for c in checks]
+    active_text = _strip_config_comments(config_text)
+    findings = [_evaluate_check(c, active_text) for c in checks]
     passed = sum(1 for f in findings if f.passed)
     return AuditReport(
         server=server,
@@ -1198,6 +2075,25 @@ def cli() -> None:
     show_default=True,
 )
 @click.option(
+    "--distributed-min-ips",
+    type=int,
+    default=DetectorConfig.distributed_min_ips,
+    show_default=True,
+    help="Distinct IPs in one subnet needed for a distributed verdict",
+)
+@click.option(
+    "--subnet-v4-prefix",
+    type=int,
+    default=DetectorConfig.subnet_v4_prefix,
+    show_default=True,
+)
+@click.option(
+    "--subnet-v6-prefix",
+    type=int,
+    default=DetectorConfig.subnet_v6_prefix,
+    show_default=True,
+)
+@click.option(
     "--report-html",
     "html_path",
     type=click.Path(dir_okay=False, writable=True),
@@ -1218,6 +2114,9 @@ def detect_cmd(
     slow_bps: float,
     max_conns: int,
     max_idle: float,
+    distributed_min_ips: int,
+    subnet_v4_prefix: int,
+    subnet_v6_prefix: int,
     html_path: str | None,
     prometheus_path: str | None,
 ) -> None:
@@ -1229,6 +2128,9 @@ def detect_cmd(
         slow_bytes_per_second=slow_bps,
         max_connections_per_ip=max_conns,
         max_idle_seconds=max_idle,
+        distributed_min_ips=distributed_min_ips,
+        subnet_v4_prefix=subnet_v4_prefix,
+        subnet_v6_prefix=subnet_v6_prefix,
     )
     report = detect(samples, config)
     payload = json.dumps(report_to_dict(report), indent=2)
@@ -1249,6 +2151,289 @@ def detect_cmd(
     elif not (html_path or prometheus_path):
         click.echo(payload)
 
+    if report.attack_detected:
+        raise SystemExit(1)
+
+
+@cli.command("detect-trend")
+@click.option(
+    "--input",
+    "input_path",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="JSON array of connection snapshots (default: read from stdin)",
+)
+@click.option(
+    "--report",
+    "report_path",
+    type=click.Path(dir_okay=False, writable=True),
+    default=None,
+    help="Write the JSON trend report to this path (default: stdout)",
+)
+@click.option("--alpha", type=float, default=TrendConfig.alpha, show_default=True)
+@click.option("--slack", type=float, default=TrendConfig.slack, show_default=True)
+@click.option("--threshold", type=float, default=TrendConfig.threshold, show_default=True)
+@click.option(
+    "--report-html",
+    "html_path",
+    type=click.Path(dir_okay=False, writable=True),
+    default=None,
+    help="Write a self-contained HTML trend report to this path",
+)
+@click.option(
+    "--report-prometheus",
+    "prometheus_path",
+    type=click.Path(dir_okay=False, writable=True),
+    default=None,
+    help="Write Prometheus text-exposition metrics to this path",
+)
+def detect_trend_cmd(
+    input_path: str | None,
+    report_path: str | None,
+    alpha: float,
+    slack: float,
+    threshold: float,
+    html_path: str | None,
+    prometheus_path: str | None,
+) -> None:
+    """Detect sustained slow-HTTP growth across snapshots; exit 1 on attack."""
+    raw = Path(input_path).read_text() if input_path else sys.stdin.read()
+    data = json.loads(raw)
+    if not isinstance(data, list):
+        raise click.ClickException("trend input must be a JSON array of snapshots")
+    snapshots = [load_samples(json.dumps(snapshot)) for snapshot in data]
+    report = detect_trend(snapshots, TrendConfig(alpha=alpha, slack=slack, threshold=threshold))
+    payload = json.dumps(trend_report_to_dict(report), indent=2)
+    if html_path:
+        Path(html_path).write_text(render_trend_html(report))
+    if prometheus_path:
+        Path(prometheus_path).write_text(render_trend_prometheus(report))
+    if report_path:
+        Path(report_path).write_text(payload + "\n")
+    elif not (html_path or prometheus_path):
+        click.echo(payload)
+    if report.attack_detected:
+        raise SystemExit(1)
+
+
+@cli.command("detect-sprt")
+@click.option(
+    "--input",
+    "input_path",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="JSON array of connection snapshots (default: read from stdin)",
+)
+@click.option(
+    "--report",
+    "report_path",
+    type=click.Path(dir_okay=False, writable=True),
+    default=None,
+    help="Write the JSON SPRT report to this path (default: stdout)",
+)
+@click.option(
+    "--alpha",
+    type=float,
+    default=SprtConfig.alpha,
+    show_default=True,
+    help="Maximum false-alarm probability",
+)
+@click.option(
+    "--beta",
+    type=float,
+    default=SprtConfig.beta,
+    show_default=True,
+    help="Maximum missed-detection probability",
+)
+@click.option(
+    "--lift",
+    type=float,
+    default=SprtConfig.lift,
+    show_default=True,
+    help="Attack-to-normal rate ratio under H1",
+)
+@click.option(
+    "--smoothing",
+    type=float,
+    default=SprtConfig.smoothing,
+    show_default=True,
+    help="EWMA weight when updating a subject's normal rate",
+)
+@click.option(
+    "--min-baseline",
+    type=float,
+    default=SprtConfig.min_baseline,
+    show_default=True,
+    help="Floor for an initially idle subject's normal rate",
+)
+@click.option(
+    "--report-html",
+    "html_path",
+    type=click.Path(dir_okay=False, writable=True),
+    default=None,
+    help="Write a self-contained HTML SPRT report to this path",
+)
+@click.option(
+    "--report-prometheus",
+    "prometheus_path",
+    type=click.Path(dir_okay=False, writable=True),
+    default=None,
+    help="Write Prometheus text-exposition metrics to this path",
+)
+def detect_sprt_cmd(
+    input_path: str | None,
+    report_path: str | None,
+    alpha: float,
+    beta: float,
+    lift: float,
+    smoothing: float,
+    min_baseline: float,
+    html_path: str | None,
+    prometheus_path: str | None,
+) -> None:
+    """Sequential likelihood detector for per-IP and cross-subnet botnets; exit 1 on attack."""
+    raw = Path(input_path).read_text() if input_path else sys.stdin.read()
+    data = json.loads(raw)
+    if not isinstance(data, list):
+        raise click.ClickException("sprt input must be a JSON array of snapshots")
+    snapshots = [load_samples(json.dumps(snapshot)) for snapshot in data]
+    config = SprtConfig(
+        alpha=alpha,
+        beta=beta,
+        lift=lift,
+        smoothing=smoothing,
+        min_baseline=min_baseline,
+    )
+    report = detect_sprt(snapshots, config)
+    payload = json.dumps(sprt_report_to_dict(report), indent=2)
+    if html_path:
+        Path(html_path).write_text(render_sprt_html(report))
+    if prometheus_path:
+        Path(prometheus_path).write_text(render_sprt_prometheus(report))
+    if report_path:
+        Path(report_path).write_text(payload + "\n")
+    elif not (html_path or prometheus_path):
+        click.echo(payload)
+    if report.attack_detected:
+        raise SystemExit(1)
+
+
+@cli.command("detect-advanced")
+@click.option(
+    "--input",
+    "input_path",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="JSON array of connection snapshots (default: read from stdin)",
+)
+@click.option(
+    "--report",
+    "report_path",
+    type=click.Path(dir_okay=False, writable=True),
+    default=None,
+    help="Write the JSON advanced report to this path (default: stdout)",
+)
+@click.option(
+    "--z-threshold",
+    type=float,
+    default=AdvancedConfig.z_threshold,
+    show_default=True,
+    help="Robust z-score at which a feature counts as breached",
+)
+@click.option(
+    "--mad-floor",
+    type=float,
+    default=AdvancedConfig.mad_floor,
+    show_default=True,
+    help="Floor replacing a zero MAD in the robust z-score",
+)
+@click.option(
+    "--bucket-seconds",
+    type=float,
+    default=AdvancedConfig.bucket_seconds,
+    show_default=True,
+    help="Width of a timestamp bucket for the entropy layer",
+)
+@click.option(
+    "--min-new-sources",
+    type=int,
+    default=AdvancedConfig.min_new_sources,
+    show_default=True,
+    help="Distinct new IPs required for an entropy finding",
+)
+@click.option(
+    "--entropy-threshold",
+    type=float,
+    default=AdvancedConfig.entropy_threshold,
+    show_default=True,
+    help="Minimum normalised prefix entropy for a burst",
+)
+@click.option(
+    "--stay",
+    type=float,
+    default=AdvancedConfig.stay,
+    show_default=True,
+    help="HMM probability of staying in the normal state",
+)
+@click.option(
+    "--persist",
+    type=float,
+    default=AdvancedConfig.persist,
+    show_default=True,
+    help="HMM probability of staying in the attack state",
+)
+@click.option(
+    "--report-html",
+    "html_path",
+    type=click.Path(dir_okay=False, writable=True),
+    default=None,
+    help="Write a self-contained HTML advanced report to this path",
+)
+@click.option(
+    "--report-prometheus",
+    "prometheus_path",
+    type=click.Path(dir_okay=False, writable=True),
+    default=None,
+    help="Write Prometheus text-exposition metrics to this path",
+)
+def detect_advanced_cmd(
+    input_path: str | None,
+    report_path: str | None,
+    z_threshold: float,
+    mad_floor: float,
+    bucket_seconds: float,
+    min_new_sources: int,
+    entropy_threshold: float,
+    stay: float,
+    persist: float,
+    html_path: str | None,
+    prometheus_path: str | None,
+) -> None:
+    """Robust MAD, source-entropy, and HMM detection; exit 1 on any finding."""
+    raw = Path(input_path).read_text() if input_path else sys.stdin.read()
+    data = json.loads(raw)
+    if not isinstance(data, list):
+        raise click.ClickException("advanced input must be a JSON array of snapshots")
+    snapshots = [load_samples(json.dumps(snapshot)) for snapshot in data]
+    config = AdvancedConfig(
+        z_threshold=z_threshold,
+        mad_floor=mad_floor,
+        bucket_seconds=bucket_seconds,
+        min_new_sources=min_new_sources,
+        entropy_threshold=entropy_threshold,
+        stay=stay,
+        persist=persist,
+    )
+    report = detect_advanced(snapshots, config)
+    payload = json.dumps(advanced_report_to_dict(report), indent=2)
+    if html_path:
+        Path(html_path).write_text(render_advanced_html(report))
+    if prometheus_path:
+        Path(prometheus_path).write_text(render_advanced_prometheus(report))
+    if report_path:
+        Path(report_path).write_text(payload + "\n")
+    elif not (html_path or prometheus_path):
+        click.echo(payload)
     if report.attack_detected:
         raise SystemExit(1)
 
@@ -1333,6 +2518,19 @@ def harden_cmd(
     show_default=True,
 )
 @click.option(
+    "--distributed-total-pps",
+    type=float,
+    default=FloodDetectorConfig.distributed_total_pps,
+    show_default=True,
+    help="Combined packet rate at which many small sources count as a flood",
+)
+@click.option(
+    "--distributed-min-sources",
+    type=int,
+    default=FloodDetectorConfig.distributed_min_sources,
+    show_default=True,
+)
+@click.option(
     "--report-html",
     "html_path",
     type=click.Path(dir_okay=False, writable=True),
@@ -1354,6 +2552,8 @@ def detect_flood_cmd(
     icmp_pps: float,
     amp_bytes: float,
     amp_pps: float,
+    distributed_total_pps: float,
+    distributed_min_sources: int,
     html_path: str | None,
     prometheus_path: str | None,
 ) -> None:
@@ -1366,6 +2566,8 @@ def detect_flood_cmd(
         icmp_pps=icmp_pps,
         amplification_min_avg_bytes=amp_bytes,
         amplification_min_pps=amp_pps,
+        distributed_total_pps=distributed_total_pps,
+        distributed_min_sources=distributed_min_sources,
     )
     report = detect_floods(flows, config)
     payload = json.dumps(flood_report_to_dict(report), indent=2)
@@ -1392,7 +2594,7 @@ def detect_flood_cmd(
     type=int,
     default=NetworkMitigationParams.syn_rate_per_second,
     show_default=True,
-    help="Accepted new SYNs per second (iptables)",
+    help="Accepted new SYNs per second (iptables/nftables)",
 )
 @click.option(
     "--udp-rate",

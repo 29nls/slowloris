@@ -8,6 +8,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Robust multi-layer detector (`detect-advanced`).** Combines three
+  complementary layers over a snapshot sequence: a per-IP MAD/robust z-score
+  over incomplete count, age, transfer rate and idle time (needs two breached
+  features, resists outliers); a source-entropy channel that buckets newly seen
+  IPs by timestamp and scores how widely they spread over subnet prefixes; and
+  a two-state HMM over the mean robust z-score that distinguishes a sustained
+  regime change from a single spike. Tuned via `--z-threshold`, `--mad-floor`,
+  `--bucket-seconds`, `--min-new-sources`, `--entropy-threshold`, `--stay` and
+  `--persist`. JSON findings carry `method`, `subject`, `snapshot`, `detail`,
+  `verdict` plus `hmm_observations`; `--report-html` and
+  `--report-prometheus` emit `slowloris_defense_advanced_*` artifacts; exit
+  code 1 on any finding.
+- **Strongest sequential detector (`detect-sprt`).** Wald's sequential
+  probability ratio test accumulates a Poisson log-likelihood ratio for each
+  client IP and for the global count of distinct slow IPs. Error budgets
+  `--alpha`/`--beta` derive the decision bound, `--lift` sets the attack rate
+  ratio, and `--smoothing`/`--min-baseline` tune the baseline. The source-count
+  channel detects botnets spread across many subnets — a case the `/24` / `/64`
+  grouping and per-IP CUSUM both miss. JSON findings carry `scope`, `subject`,
+  `baseline`, `latest`, `llr`, `verdict`; `--report-html` and
+  `--report-prometheus` emit `slowloris_defense_sprt_*` metrics; exit code 1 on
+  detection.
+- **Statistical trend detection (`detect-trend`).** Compares a sequence of
+  connection snapshots instead of judging one instant: an EWMA baseline plus a
+  one-sided CUSUM flags clients whose incomplete-request count drifts above
+  *their own* normal load. Configurable via `--alpha`, `--slack`, and
+  `--threshold`; CI-gatable exit code, JSON report to stdout or `--report`.
+  `--report-html` and `--report-prometheus` write a self-contained trend report
+  and `slowloris_defense_trend_*` metrics.
+- **Distributed slow-HTTP detection.** The snapshot detector now groups slow
+  clients by IP subnet (IPv4 `/24`, IPv6 `/64`) and escalates a group to
+  `malicious` when `distributed_min_ips` distinct IPs share the footprint —
+  catches low-and-slow botnets that evade per-IP caps. New `risk` (0-100)
+  and `confidence` fields give a continuous signal next to the legacy score.
+- **Distributed flood detection.** `detect-flood` aggregates flows from many
+  sources so sub-threshold SYN/UDP/ICMP streams are flagged as
+  `distributed_flood` when their combined rate and source count cross the
+  configured thresholds.
+- **nftables hardening target.** `harden-net nftables` emits an `inet`
+  table with connection tracking, amplifier source-port drops and SYN/UDP/ICMP
+  rate limits — the modern replacement for the iptables ruleset.
+- **Comment-aware config audit.** `audit` ignores `#` comments (while keeping
+  `#` inside quoted values), so a directive that was merely documented out can
+  no longer satisfy a hardening check.
+
+### Changed
+- Detection JSON reports include `subnet_findings`; Prometheus output gained
+  `slowloris_defense_ip_risk` and `slowloris_defense_distributed_subnets`, and
+  the HTML report shows risk plus distributed footprints.
+- `detect` accepts `--distributed-min-ips`, `--subnet-v4-prefix`, and
+  `--subnet-v6-prefix` for tuning distributed footprints.
+
+### Added (earlier in this cycle)
 - **Defensive tooling (`slowloris-defend`).** A server-side counterpart in
   `defense.py` with two subcommands: `detect` scores a JSON snapshot of
   in-progress connections for slowloris signatures (per-IP concurrency,

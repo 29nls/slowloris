@@ -9,3 +9,6 @@ dist/
 # Virtual environments
 .venv/
 venv/
+
+# Local smoke-test fixtures
+scratch/
