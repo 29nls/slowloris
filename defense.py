@@ -25,7 +25,7 @@ import math
 import re
 import statistics
 import sys
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from html import escape
 from pathlib import Path
@@ -627,9 +627,13 @@ class AdvancedConfig:
     mad_floor: float = 1.0
     bucket_seconds: float = 1.0
     min_new_sources: int = 5
+    min_distinct_prefixes: int = 4
     entropy_threshold: float = 0.8
     stay: float = 0.9
     persist: float = 0.9
+    max_tracked_ips: int = 10_000
+    history_ttl_seconds: float = 1800.0
+    alert_p_threshold: float = 0.05
 
     def __post_init__(self) -> None:
         if self.z_threshold <= 0:
@@ -640,12 +644,20 @@ class AdvancedConfig:
             raise ValueError("bucket_seconds must be positive")
         if self.min_new_sources < 2:
             raise ValueError("min_new_sources must be >= 2")
+        if self.min_distinct_prefixes < 2:
+            raise ValueError("min_distinct_prefixes must be >= 2")
         if not 0 < self.entropy_threshold <= 1:
             raise ValueError("entropy_threshold must be in (0, 1]")
         if not 0 < self.stay < 1:
             raise ValueError("stay must be in (0, 1)")
         if not 0 < self.persist < 1:
             raise ValueError("persist must be in (0, 1)")
+        if self.max_tracked_ips < 1:
+            raise ValueError("max_tracked_ips must be >= 1")
+        if self.history_ttl_seconds <= 0:
+            raise ValueError("history_ttl_seconds must be positive")
+        if not 0 < self.alert_p_threshold < 1:
+            raise ValueError("alert_p_threshold must be in (0, 1)")
 
 
 @dataclass
@@ -657,6 +669,7 @@ class AdvancedFinding:
     snapshot: int
     detail: dict[str, object]
     verdict: Verdict = Verdict.MALICIOUS
+    p_value: float = 1.0
 
 
 @dataclass
@@ -664,10 +677,15 @@ class AdvancedReport:
     snapshots: int
     findings: list[AdvancedFinding]
     hmm_observations: list[float]
+    fused_p_value: float = 1.0
+    severity: str = "ok"
+    tracked_ips: int = 0
+    alert_p_threshold: float = 0.05
+    timestamp_guard_triggers: int = 0
 
     @property
     def attack_detected(self) -> bool:
-        return bool(self.findings)
+        return self.fused_p_value < self.alert_p_threshold
 
 
 def _ip_prefix(ip: str) -> str:
@@ -708,6 +726,52 @@ def _mad_z(value: float, history: list[float], floor: float) -> float:
     median = statistics.median(history)
     mad = statistics.median([abs(item - median) for item in history])
     return 0.6745 * (value - median) / max(mad, floor)
+
+
+def _calibrated_p(ratio: float) -> float:
+    """Map evidence/threshold ratio to a p-value; ratio 1 gives ~0.05."""
+    return math.exp(-3.0 * max(0.0, ratio))
+
+
+def _fisher_combine(p_values: list[float]) -> float:
+    """Fisher's method for independent p-values, without SciPy.
+
+    Under the null, ``-2 * sum(log p)`` is chi-square with ``2k`` degrees of
+    freedom. Its survival function has a closed form for even degrees.
+    """
+    if not p_values:
+        return 1.0
+    clipped = [min(1.0, max(p, 1e-12)) for p in p_values]
+    statistic = -2.0 * sum(math.log(p) for p in clipped)
+    half = statistic / 2.0
+    total = 1.0
+    for j in range(1, len(clipped)):
+        total += half**j / math.factorial(j)
+    return min(1.0, math.exp(-half) * total)
+
+
+def _fuse_by_layer(findings: list[AdvancedFinding]) -> float:
+    """Fisher over one p-value per layer, not one per finding.
+
+    Degrees of freedom must be the number of independent layers (at most three).
+    Using every finding makes a busier subject look more guilty without new
+    evidence: twenty findings at p=0.04 would otherwise combine to ~3e-11.
+    """
+    layer_p: dict[str, float] = {}
+    for finding in findings:
+        layer_p[finding.method] = min(layer_p.get(finding.method, 1.0), finding.p_value)
+    return _fisher_combine(list(layer_p.values()))
+
+
+def _severity_from_p(p_value: float, alert_p_threshold: float = 0.05) -> str:
+    """Grade fused evidence relative to the threshold actually used to alert."""
+    if p_value < alert_p_threshold / 50:
+        return "critical"
+    if p_value < alert_p_threshold / 5:
+        return "high"
+    if p_value < alert_p_threshold:
+        return "medium"
+    return "ok"
 
 
 def _viterbi_states(observations: list[float], config: AdvancedConfig) -> list[int]:
@@ -761,10 +825,29 @@ def detect_advanced(
     config = config or AdvancedConfig()
     findings: list[AdvancedFinding] = []
     histories: dict[str, list[tuple[float, ...]]] = {}
-    seen_ips: set[str] = set()
+    last_seen: dict[str, float] = {}
     observations: list[float] = []
+    previous_now: float | None = None
+    guard_triggers = 0
 
     for index, snapshot in enumerate(snapshots):
+        timestamps = [s.timestamp for s in snapshot if s.timestamp > 0]
+        has_timestamps = bool(timestamps)
+        candidate = min(timestamps) if has_timestamps else float(index)
+        if previous_now is not None and (
+            candidate < previous_now or candidate > previous_now + config.history_ttl_seconds
+        ):
+            candidate = previous_now
+            guard_triggers += 1
+        now = candidate
+        previous_now = now
+        expired = [
+            ip for ip, seen_at in last_seen.items() if now - seen_at > config.history_ttl_seconds
+        ]
+        for ip in expired:
+            last_seen.pop(ip, None)
+            histories.pop(ip, None)
+
         vectors = {ip: _feature_vector(snapshot, ip) for ip in {s.client_ip for s in snapshot}}
         max_z = 0.0
         if index >= 3:
@@ -776,7 +859,8 @@ def detect_advanced(
                     name: _mad_z(vector[i], [h[i] for h in history], config.mad_floor)
                     for i, name in enumerate(_ADVANCED_FEATURES)
                 }
-                max_z = max(max_z, max(z_scores.values()))
+                score = max(z_scores.values())
+                max_z = max(max_z, score)
                 breached = [name for name, z in z_scores.items() if z >= config.z_threshold]
                 if len(breached) >= 2:
                     findings.append(
@@ -786,27 +870,37 @@ def detect_advanced(
                             snapshot=index,
                             detail={
                                 "features": {name: round(z_scores[name], 2) for name in breached},
-                                "max_z": round(max(z_scores.values()), 2),
+                                "max_z": round(score, 2),
                             },
+                            p_value=_calibrated_p(score / config.z_threshold),
                         )
                     )
         for ip, vector in vectors.items():
             histories.setdefault(ip, []).append(vector)
         observations.append(max_z)
 
-        has_timestamps = any(s.timestamp > 0 for s in snapshot)
         buckets: dict[int, list[ConnectionSample]] = {}
         for sample in snapshot:
-            key = int(sample.timestamp // config.bucket_seconds) if has_timestamps else index
+            stamp = sample.timestamp if sample.timestamp > 0 else now
+            if stamp < now or stamp > now + config.history_ttl_seconds:
+                stamp = now
+            key = int(stamp // config.bucket_seconds) if has_timestamps else index
             buckets.setdefault(key, []).append(sample)
 
         for bucket, samples in buckets.items():
-            fresh = [s for s in samples if s.client_ip not in seen_ips]
+            fresh = [s for s in samples if s.client_ip not in last_seen]
             unique_fresh = {s.client_ip: s for s in fresh}
             if index > 0 and len(unique_fresh) >= config.min_new_sources:
                 prefixes = [_ip_prefix(s.client_ip) for s in unique_fresh.values()]
+                distinct_prefixes = len(set(prefixes))
                 entropy = _normalized_entropy(prefixes)
-                if entropy >= config.entropy_threshold:
+                if (
+                    distinct_prefixes >= config.min_distinct_prefixes
+                    and entropy >= config.entropy_threshold
+                ):
+                    ratio = (len(unique_fresh) / config.min_new_sources) * (
+                        entropy / config.entropy_threshold
+                    )
                     findings.append(
                         AdvancedFinding(
                             method="entropy",
@@ -814,12 +908,24 @@ def detect_advanced(
                             snapshot=index,
                             detail={
                                 "new_sources": len(unique_fresh),
-                                "distinct_prefixes": len(set(prefixes)),
+                                "distinct_prefixes": distinct_prefixes,
                                 "entropy": round(entropy, 3),
                             },
+                            p_value=_calibrated_p(ratio),
                         )
                     )
-        seen_ips.update(sample.client_ip for sample in snapshot)
+
+        for ip in vectors:
+            last_seen[ip] = now
+        if len(last_seen) > config.max_tracked_ips:
+            keep = set(
+                sorted(last_seen, key=lambda ip: last_seen[ip], reverse=True)[
+                    : config.max_tracked_ips
+                ]
+            )
+            for ip in set(last_seen) - keep:
+                last_seen.pop(ip, None)
+                histories.pop(ip, None)
 
     states = _viterbi_states(observations, config)
     start = 0
@@ -832,6 +938,8 @@ def detect_advanced(
             end += 1
         run = observations[start : end + 1]
         if max(run) >= config.z_threshold / 2:
+            peak = max(run)
+            ratio = (peak / config.z_threshold) * (len(run) / 3.0)
             findings.append(
                 AdvancedFinding(
                     method="hmm",
@@ -840,15 +948,26 @@ def detect_advanced(
                     detail={
                         "start": start,
                         "end": end,
-                        "peak_z": round(max(run), 2),
+                        "peak_z": round(peak, 2),
                         "mean_z": round(sum(run) / len(run), 2),
                     },
+                    p_value=_calibrated_p(ratio),
                 )
             )
         start = end + 1
 
     findings.sort(key=lambda f: (f.snapshot, f.method, f.subject))
-    return AdvancedReport(len(snapshots), findings, observations)
+    fused_p = _fuse_by_layer(findings)
+    return AdvancedReport(
+        len(snapshots),
+        findings,
+        observations,
+        fused_p_value=fused_p,
+        severity=_severity_from_p(fused_p, config.alert_p_threshold),
+        tracked_ips=len(last_seen),
+        alert_p_threshold=config.alert_p_threshold,
+        timestamp_guard_triggers=guard_triggers,
+    )
 
 
 def advanced_report_to_dict(report: AdvancedReport) -> dict[str, object]:
@@ -857,7 +976,114 @@ def advanced_report_to_dict(report: AdvancedReport) -> dict[str, object]:
         "snapshots": report.snapshots,
         "attack_detected": report.attack_detected,
         "hmm_observations": [round(value, 2) for value in report.hmm_observations],
+        "fused_p_value": report.fused_p_value,
+        "severity": report.severity,
+        "tracked_ips": report.tracked_ips,
+        "alert_p_threshold": report.alert_p_threshold,
+        "timestamp_guard_triggers": report.timestamp_guard_triggers,
         "findings": [{**asdict(f), "verdict": f.verdict.value} for f in report.findings],
+    }
+
+
+def _pr_auc(labels: list[int], scores: list[float]) -> float:
+    """Step-function area under the precision-recall curve."""
+    positives = sum(labels)
+    if positives == 0:
+        return 0.0
+    order = sorted(range(len(labels)), key=lambda i: scores[i], reverse=True)
+    tp = fp = 0
+    previous_recall = 0.0
+    area = 0.0
+    for i in order:
+        if labels[i]:
+            tp += 1
+        else:
+            fp += 1
+        recall = tp / positives
+        precision = tp / (tp + fp)
+        area += (recall - previous_recall) * precision
+        previous_recall = recall
+    return area
+
+
+def benchmark_advanced(
+    labelled_snapshots: list[tuple[list[list[ConnectionSample]], bool]],
+    config: AdvancedConfig | None = None,
+    alert_p_threshold: float | None = None,
+    target_fp_per_day: float = 1.0,
+    min_negatives: int = 24,
+) -> dict[str, object]:
+    """Score labelled fixtures and calibrate the alert threshold.
+
+    Positive label: attack active AND a legitimate probe fails or exceeds 5s
+    for at least 10s. Negative label: flash crowd at roughly 10x normal volume
+    with no attack, probe healthy. The detector is a passive observer of
+    connection metadata; it never observes ``down`` directly. Each negative
+    fixture represents one hour at 10k connections.
+
+    With ``alert_p_threshold=None`` the threshold is calibrated from half the
+    negative fixtures (empirical null) to satisfy ``target_fp_per_day``; FP is
+    counted only on the untouched half. This calibrates the decision cut, not
+    the Fisher independence assumption used to rank windows, so in-sample FP
+    numbers are optimistic. ``meets_target`` also needs at least one positive
+    and ``min_negatives`` negatives (default 24, one fixture = one hour): a
+    zero-FP rate from an empty or in-sample null is not validation.
+    """
+    if target_fp_per_day < 0:
+        raise ValueError("target_fp_per_day must be non-negative")
+    if min_negatives < 2:
+        raise ValueError("min_negatives must be >= 2")
+    labels: list[int] = []
+    p_values: list[float] = []
+    scores: list[float] = []
+    for snapshots, is_attack in labelled_snapshots:
+        report = detect_advanced(snapshots, config)
+        labels.append(int(is_attack))
+        p_values.append(report.fused_p_value)
+        scores.append(-math.log10(max(report.fused_p_value, 1e-12)))
+
+    pr_auc = _pr_auc(labels, scores)
+    negatives = labels.count(0)
+    positives = labels.count(1)
+    negative_p = [p for label, p in zip(labels, p_values, strict=True) if not label]
+    negative_scores = [s for label, s in zip(labels, scores, strict=True) if not label]
+    # Fit on half the negatives, measure FP on the untouched half. A fixed
+    # threshold is not fitted, so all negatives are held out.
+    calibration_count = negatives // 2 if alert_p_threshold is None else 0
+    calibrated = calibration_count > 0
+    if alert_p_threshold is not None:
+        threshold = alert_p_threshold
+    elif calibration_count:
+        allowed = int(target_fp_per_day / 24 * calibration_count)
+        fit_scores = negative_scores[:calibration_count]
+        if allowed >= len(fit_scores):
+            threshold = 1.0
+        elif allowed == 0:
+            threshold = 10 ** -(max(fit_scores) + 1e-12)
+        else:
+            ordered = sorted(fit_scores, reverse=True)
+            threshold = 10 ** -(ordered[allowed] + 1e-12)
+        threshold = min(1.0, max(1e-12, threshold))
+    else:
+        threshold = (config or AdvancedConfig()).alert_p_threshold
+
+    holdout_p = negative_p[calibration_count:]
+    holdout_negatives = len(holdout_p)
+    false_positives = sum(1 for p in holdout_p if p < threshold)
+    fp_per_day = false_positives / holdout_negatives * 24 if holdout_negatives else 0.0
+    sufficient = positives >= 1 and negatives >= min_negatives and holdout_negatives > 0
+    return {
+        "samples": len(labels),
+        "positives": positives,
+        "negatives": negatives,
+        "pr_auc": round(pr_auc, 6),
+        "alert_p_threshold": threshold,
+        "threshold_calibrated": calibrated,
+        "holdout_negatives": holdout_negatives,
+        "sufficient_negatives": negatives >= min_negatives,
+        "false_positives": false_positives,
+        "fp_per_day": round(fp_per_day, 6),
+        "meets_target": sufficient and pr_auc >= 0.95 and fp_per_day <= target_fp_per_day,
     }
 
 
@@ -1500,6 +1726,7 @@ def render_sprt_prometheus(report: SprtReport) -> str:
 
 def render_advanced_prometheus(report: AdvancedReport) -> str:
     """Render an ``AdvancedReport`` as Prometheus text-exposition metrics."""
+    severity_rank = {"ok": 0, "medium": 1, "high": 2, "critical": 3}.get(report.severity, 0)
     lines = [
         "# HELP slowloris_defense_advanced_snapshots Number of analysed snapshots",
         "# TYPE slowloris_defense_advanced_snapshots gauge",
@@ -1512,6 +1739,19 @@ def render_advanced_prometheus(report: AdvancedReport) -> str:
         f"slowloris_defense_advanced_findings {len(report.findings)}",
         "# HELP slowloris_defense_advanced_score Evidence score per finding",
         "# TYPE slowloris_defense_advanced_score gauge",
+        "# HELP slowloris_defense_advanced_fused_p Fisher-combined p-value across layers",
+        "# TYPE slowloris_defense_advanced_fused_p gauge",
+        f"slowloris_defense_advanced_fused_p {report.fused_p_value:.6g}",
+        "# HELP slowloris_defense_advanced_severity Ordinal fused severity (0-3)",
+        "# TYPE slowloris_defense_advanced_severity gauge",
+        f'slowloris_defense_advanced_severity{{severity="{_prom_escape(report.severity)}"}} '
+        f"{severity_rank}",
+        "# HELP slowloris_defense_advanced_alert_p_threshold Decision p-value cutoff",
+        "# TYPE slowloris_defense_advanced_alert_p_threshold gauge",
+        f"slowloris_defense_advanced_alert_p_threshold {report.alert_p_threshold:.6g}",
+        "# HELP slowloris_defense_advanced_timestamp_guard Rejected timestamp windows",
+        "# TYPE slowloris_defense_advanced_timestamp_guard counter",
+        f"slowloris_defense_advanced_timestamp_guard {report.timestamp_guard_triggers}",
     ]
     for f in report.findings:
         detail = f.detail
@@ -1647,7 +1887,7 @@ def render_sprt_html(report: SprtReport) -> str:
 
 def render_advanced_html(report: AdvancedReport) -> str:
     """Render a self-contained HTML report for an ``AdvancedReport``."""
-    risk = "critical" if report.attack_detected else "ok"
+    risk = report.severity if report.attack_detected else "ok"
     rows = "".join(
         f"<tr><td>{escape(f.method)}</td><td>{escape(f.subject)}</td>"
         f"<td>{f.snapshot}</td><td>{escape(json.dumps(f.detail, sort_keys=True))}</td>"
@@ -1658,6 +1898,10 @@ def render_advanced_html(report: AdvancedReport) -> str:
         f'<p>Overall risk: <span class="{risk}">{risk}</span></p>'
         f"<ul><li><b>Snapshots</b>: {report.snapshots}</li>"
         f"<li><b>Findings</b>: {len(report.findings)}</li>"
+        f"<li><b>Fused p</b>: {report.fused_p_value:.6g}</li>"
+        f"<li><b>Alert threshold</b>: {report.alert_p_threshold:.6g}</li>"
+        f"<li><b>Tracked IPs</b>: {report.tracked_ips}</li>"
+        f"<li><b>Timestamp guard</b>: {report.timestamp_guard_triggers}</li>"
         f"<li><b>HMM observations</b>: "
         f"{', '.join(f'{value:.2f}' for value in report.hmm_observations)}</li></ul>"
         "<table><tr><th>Method</th><th>Subject</th><th>Snapshot</th>"
@@ -2362,6 +2606,13 @@ def detect_sprt_cmd(
     help="Distinct new IPs required for an entropy finding",
 )
 @click.option(
+    "--min-distinct-prefixes",
+    type=int,
+    default=AdvancedConfig.min_distinct_prefixes,
+    show_default=True,
+    help="Distinct source prefixes required for an entropy finding",
+)
+@click.option(
     "--entropy-threshold",
     type=float,
     default=AdvancedConfig.entropy_threshold,
@@ -2381,6 +2632,34 @@ def detect_sprt_cmd(
     default=AdvancedConfig.persist,
     show_default=True,
     help="HMM probability of staying in the attack state",
+)
+@click.option(
+    "--max-tracked-ips",
+    type=int,
+    default=AdvancedConfig.max_tracked_ips,
+    show_default=True,
+    help="Hard cap on tracked source IPs",
+)
+@click.option(
+    "--history-ttl-seconds",
+    type=float,
+    default=AdvancedConfig.history_ttl_seconds,
+    show_default=True,
+    help="Discard IP history older than this many seconds",
+)
+@click.option(
+    "--alert-p-threshold",
+    type=float,
+    default=AdvancedConfig.alert_p_threshold,
+    show_default=True,
+    help="Alert when Fisher-combined p-value is below this threshold",
+)
+@click.option(
+    "--calibrated-threshold",
+    "calibrated_path",
+    type=click.Path(exists=True, dir_okay=False),
+    default=None,
+    help="Read alert_p_threshold from a benchmark_advanced JSON report",
 )
 @click.option(
     "--report-html",
@@ -2403,13 +2682,18 @@ def detect_advanced_cmd(
     mad_floor: float,
     bucket_seconds: float,
     min_new_sources: int,
+    min_distinct_prefixes: int,
     entropy_threshold: float,
     stay: float,
     persist: float,
+    max_tracked_ips: int,
+    history_ttl_seconds: float,
+    alert_p_threshold: float,
+    calibrated_path: str | None,
     html_path: str | None,
     prometheus_path: str | None,
 ) -> None:
-    """Robust MAD, source-entropy, and HMM detection; exit 1 on any finding."""
+    """Robust MAD, source-entropy, and HMM detection; exit 1 when fused p is low."""
     raw = Path(input_path).read_text() if input_path else sys.stdin.read()
     data = json.loads(raw)
     if not isinstance(data, list):
@@ -2420,10 +2704,20 @@ def detect_advanced_cmd(
         mad_floor=mad_floor,
         bucket_seconds=bucket_seconds,
         min_new_sources=min_new_sources,
+        min_distinct_prefixes=min_distinct_prefixes,
         entropy_threshold=entropy_threshold,
         stay=stay,
         persist=persist,
+        max_tracked_ips=max_tracked_ips,
+        history_ttl_seconds=history_ttl_seconds,
+        alert_p_threshold=alert_p_threshold,
     )
+    if calibrated_path:
+        calibration = json.loads(Path(calibrated_path).read_text())
+        threshold = calibration.get("alert_p_threshold")
+        if not isinstance(threshold, (int, float)) or not 0 < threshold < 1:
+            raise click.ClickException("calibrated threshold must be in (0, 1)")
+        config = replace(config, alert_p_threshold=float(threshold))
     report = detect_advanced(snapshots, config)
     payload = json.dumps(advanced_report_to_dict(report), indent=2)
     if html_path:

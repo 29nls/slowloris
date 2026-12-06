@@ -15,11 +15,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   IPs by timestamp and scores how widely they spread over subnet prefixes; and
   a two-state HMM over the mean robust z-score that distinguishes a sustained
   regime change from a single spike. Tuned via `--z-threshold`, `--mad-floor`,
-  `--bucket-seconds`, `--min-new-sources`, `--entropy-threshold`, `--stay` and
-  `--persist`. JSON findings carry `method`, `subject`, `snapshot`, `detail`,
-  `verdict` plus `hmm_observations`; `--report-html` and
-  `--report-prometheus` emit `slowloris_defense_advanced_*` artifacts; exit
-  code 1 on any finding.
+  `--bucket-seconds`, `--min-new-sources`, `--min-distinct-prefixes`,
+  `--entropy-threshold`, `--stay`, `--persist`, `--max-tracked-ips`,
+  `--history-ttl-seconds`, `--alert-p-threshold` and `--calibrated-threshold`.
+  New JSON fields: findings `p_value`, report `fused_p_value`, `severity`,
+  `tracked_ips`, `alert_p_threshold`, `timestamp_guard_triggers`; benchmark
+  fields `holdout_negatives` and `sufficient_negatives`. `--report-html` and
+  `--report-prometheus` emit `slowloris_defense_advanced_*` artifacts including
+  `fused_p` and `severity`.
+  `benchmark_advanced()` is the go/no-go gate: step-function PR-AUC and FP/day
+  from labelled snapshots, with `meets_target` at PR-AUC ≥ 0.95 and FP/day ≤ 1.
+  FP is counted at the alert threshold (`p < threshold`), not at `score > 0`;
+  `target_fp_per_day` and an optional empirical-null threshold calibration keep
+  the decision consistent with the alert rule.
+- **Unified alert decision and timestamp guard.** `attack_detected`, CLI exit
+  code and Prometheus `attack_detected` now use
+  `fused_p_value < --alert-p-threshold` (default `0.05`), not layer finding
+  count. Backward timestamps or forward jumps beyond `--history-ttl-seconds`
+  clamp to the last trusted time and increment `timestamp_guard_triggers`.
+  New JSON fields `alert_p_threshold` / `timestamp_guard_triggers` and metrics
+  `slowloris_defense_advanced_alert_p_threshold` /
+  `slowloris_defense_advanced_timestamp_guard` make the rule observable.
 - **Strongest sequential detector (`detect-sprt`).** Wald's sequential
   probability ratio test accumulates a Poisson log-likelihood ratio for each
   client IP and for the global count of distinct slow IPs. Error budgets
@@ -59,6 +75,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the HTML report shows risk plus distributed footprints.
 - `detect` accepts `--distributed-min-ips`, `--subnet-v4-prefix`, and
   `--subnet-v6-prefix` for tuning distributed footprints.
+
+### Fixed
+- Fisher fusion now uses one p-value per layer instead of one per finding, so
+  many subjects at p=0.04 no longer manufacture a `critical` verdict.
+- `benchmark_advanced` rejects fewer than 24 negatives or no positives, and
+  measures FP on held-out negatives; `meets_target` can no longer pass on an
+  empty or in-sample null.
+- A stale timestamp clamps only its own sample; the remaining snapshot keeps
+  real time buckets instead of falling back to the snapshot index.
+- Entropy requires `--min-distinct-prefixes` (default 4), so a two-prefix
+  office/VPN burst is not reported as a botnet.
+- `--calibrated-threshold` injects the benchmark's `alert_p_threshold` into
+  `detect-advanced`; `severity` now scales with the active threshold instead of
+  a fixed 0.05 grid.
 
 ### Added (earlier in this cycle)
 - **Defensive tooling (`slowloris-defend`).** A server-side counterpart in

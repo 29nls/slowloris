@@ -68,11 +68,34 @@ Pertanyaan: method paling ampuh untuk sinyal yang tersedia (`ConnectionSample`
 `detect-sprt` and `detect-advanced` are additive: `detect`, `detect-trend`,
 their JSON shapes, exit semantics, and all earlier tests stay unchanged.
 
+## Operational labels and decision rule
+
+- Detector placement: passive observer of connection metadata. It never sees
+  `down`; labels come from an external probe.
+- Positive: attack active **and** legitimate probe fails or latency >5s for
+  ≥10s. Negative: flash crowd ~10x normal volume with no attack, probe healthy.
+  Each negative fixture is one hour at 10k connections. Synthesised negatives
+  are still not real traffic; FP ≤1/hari remains provisional.
+- Alert, severity and go/no-go share `fused_p < alert_p_threshold`; severity
+  cutoffs scale with that threshold. Fisher combines one p-value per layer
+  (strongest MAD / entropy / HMM finding), so subject count is not evidence.
+  `benchmark_advanced` counts FP at that threshold on held-out negatives: half
+  the negatives calibrate the cut when `alert_p_threshold=None`,
+  `min_negatives=24` is the floor, and `meets_target` also needs ≥1 positive.
+  `--calibrated-threshold` injects that cut back into `detect-advanced`. PR-AUC
+  ranking still uses Fisher, whose independence assumption is unproven for
+  MAD/entropy/HMM: calibration fixes the cut, not the layer dependence.
+- Timestamp guard clamps backward steps and forward jumps beyond TTL to the
+  last trusted time per sample; `timestamp_guard_triggers` exposes the count.
+  A stale sample no longer collapses the whole snapshot to index buckets.
+- Entropy requires `--min-distinct-prefixes` (default 4): two-prefix office/VPN
+  traffic stays silent.
+
 ## Verification
 
-Commands and results: `169 passed in 3.42s`; `ruff check .` → `All checks
+Commands and results: `179 passed in 3.90s`; `ruff check .` → `All checks
 passed!`; `ruff format --check .` → `12 files already formatted`;
-`mypy defense.py` → `Success: no issues found in 1 source file`.
+`mypy defense.py slowloris.py` → `Success: no issues found in 2 source files`.
 Real CLI smokes: `detect-trend --input scratch/trend-input.json` exited 1 with
 `"attack_detected": true`, `"cusum": 16.5`; `detect-sprt --input
 scratch/sprt-input.json` exited 1 with `"attack_detected": true`,
@@ -80,8 +103,15 @@ scratch/sprt-input.json` exited 1 with `"attack_detected": true`,
 `slowloris_defense_sprt_*` HELP/TYPE metrics; `detect-advanced --input
 scratch/advanced-input.json` exited 1 with findings `entropy/bucket:4`,
 `hmm/snapshots:4-4`, `mad/11.1.1.1`, observations
-`[0.0, 0.0, 0.0, 0.0, 64.08]`, and paired `slowloris_defense_advanced_*`
-HELP/TYPE metrics; `harden-net nftables` emitted the `inet slowloris_filter`
+`[0.0, 0.0, 0.0, 0.0, 64.08]`, `severity: critical`,
+`fused_p: 8.734930751275468e-21`, `tracked_ips: 7`,
+`alert_p_threshold: 0.05`, `timestamp_guard_triggers: 0`, and paired
+`slowloris_defense_advanced_*` HELP/TYPE metrics including
+`fused_p 8.73493e-21`, `severity{severity="critical"} 3`,
+`alert_p_threshold 0.05` and `timestamp_guard 0`. A CLI test also exited 1
+with `--calibrated-threshold` pointing at a JSON carrying
+`alert_p_threshold: 0.04`, producing `attack_detected: true` and the injected
+threshold in the report. `harden-net nftables` emitted the `inet slowloris_filter`
 table. `tests/test_modern_detection.py` covers catch cases, quiet cases,
 cross-subnet botnets missed by the older detectors, timestamp buckets, legacy
 JSON shape, renderers, and CLI wiring. Full command set:

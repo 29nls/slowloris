@@ -261,26 +261,74 @@ arrival distribution:
 - **Source entropy** — within each timestamp bucket (`--bucket-seconds`, legacy
   snapshots without timestamps use the snapshot index) and for each subnet
   prefix, scores how evenly *newly seen* clients are spread across prefixes.
-  `--min-new-sources` (default `5`) and `--entropy-threshold` (default `0.8`)
-  catch a cross-subnet burst even when every individual IP looks harmless.
+  `--min-new-sources` (default `5`), `--min-distinct-prefixes` (default `4`)
+  and `--entropy-threshold` (default `0.8`) catch a cross-subnet burst even
+  when every individual IP looks harmless; a burst spread over fewer than four
+  prefixes stays silent.
 - **HMM regime change** — a two-state Hidden Markov Model over the per-snapshot
   mean robust z-score. `--stay` (default `0.9`) and `--persist` (default `0.9`)
   set the state-transition probabilities. A single spike is absorbed; a
   sustained shift into the attack state produces a finding with `start`, `end`,
   `peak_z` and `mean_z`.
+- **Bounded state and calibrated fusion** — each layer emits a `p_value`
+  (`exp(-3 * ratio)` against its threshold). Fisher's method combines them into
+  one `fused_p_value` and a single `severity` (`ok`/`medium`/`high`/`critical`).
+  Fisher uses **one p-value per layer** (the strongest finding in each of MAD,
+  entropy, HMM), so more subjects do not manufacture degrees of freedom.
+  Severity cutoffs scale with the active threshold (`threshold/50`,
+  `threshold/5`, `threshold`). Per-IP history is capped at
+  `--max-tracked-ips` (default `10000`) and entries expire after
+  `--history-ttl-seconds` (default `1800`) of pseudo-time, so a long-running
+  collector does not grow without limit. A backward or forward timestamp jump
+  beyond the TTL is clamped to the previous trusted time and counted as
+  `timestamp_guard_triggers`; the offending sample is clamped individually, so
+  the rest of that snapshot keeps its real time buckets. The alert and exit
+  code use `fused_p_value < --alert-p-threshold` (default `0.05`), not finding
+  count. `--calibrated-threshold <benchmark.json>` injects the calibrated
+  `alert_p_threshold` from a `benchmark_advanced` report into the decision and
+  renderer instead of relying on the config default.
 
 ```bash
 slowloris-defend detect-advanced --input snapshots.json --report advanced.json \
     --z-threshold 3 --mad-floor 1 --bucket-seconds 1 \
-    --min-new-sources 4 --entropy-threshold 0.8 \
+    --min-new-sources 4 --min-distinct-prefixes 4 --entropy-threshold 0.8 \
     --stay 0.9 --persist 0.95 \
+    --max-tracked-ips 10000 --history-ttl-seconds 1800 --alert-p-threshold 0.05 \
+    --calibrated-threshold benchmark.json \
     --report-html advanced.html --report-prometheus advanced.prom
 ```
 
 Findings carry `method` (`mad`, `entropy`, `hmm`), `subject`, `snapshot`,
-`verdict` and layer-specific `detail`. The JSON also carries `hmm_observations`;
-exit code is 1 if any layer fires. Stable load, single-prefix bursts and
-transient spikes produce no findings.
+`verdict`, `p_value` and layer-specific `detail`. The JSON also carries
+`fused_p_value`, `severity`, `hmm_observations`, `tracked_ips`,
+`alert_p_threshold` and `timestamp_guard_triggers`; exit code is 1 only when
+`fused_p_value < alert_p_threshold`. Stable load, single-prefix bursts and
+transient spikes produce no findings. The Prometheus text output adds
+`slowloris_defense_advanced_fused_p`,
+`slowloris_defense_advanced_severity{severity="..."}`,
+`slowloris_defense_advanced_alert_p_threshold` and
+`slowloris_defense_advanced_timestamp_guard` (counter), and the HTML report
+shows the fused p, threshold, severity and tracked-IP count.
+
+`benchmark_advanced(labelled_snapshots, alert_p_threshold=None, min_negatives=24)`
+is the go/no-go gate. It computes a step-function PR-AUC from fused scores
+(`-log10(fused_p)`). Positive label means attack active **and** a legitimate
+probe fails or exceeds 5s for at least 10s; negative label means a flash crowd
+at roughly 10x normal volume with no attack and a healthy probe. The detector
+is a passive observer of connection metadata — it never sees `down` directly;
+each negative fixture represents one hour at 10k connections. FP/day is counted
+at the alert threshold (`p < threshold`) on **held-out** negatives: with
+`alert_p_threshold=None`, half the negatives calibrate the threshold and the
+other half measure FP; an explicit float skips fitting so all negatives are
+held out. `meets_target` needs at least one positive, `negatives >= min_negatives`
+(24 = one full day of negatives), `pr_auc >= 0.95` and
+`fp_per_day <= target_fp_per_day`; the JSON also reports `holdout_negatives`
+and `sufficient_negatives` so a zero-FP result from an empty null cannot pass.
+`--calibrated-threshold` feeds the returned `alert_p_threshold` back into
+`detect-advanced`. In-sample calibration is optimistic, and Fisher's
+independence assumption is still unvalidated: calibrated thresholds fix the
+decision cut, not the layer dependence. `benchmark_advanced` itself is a Python
+API, not a CLI command.
 
 ### Harden
 
@@ -374,7 +422,8 @@ slowloris-defend detect-advanced --input snapshots.json --report-prometheus adva
   `slowloris_defense_ip_score`, `slowloris_defense_ip_risk`,
   `slowloris_defense_distributed_subnets`, `slowloris_defense_flood_by_type`,
   `slowloris_defense_flood_max_bps`, `slowloris_defense_sprt_log_likelihood`,
-  `slowloris_defense_advanced_score`, …) for a node_exporter textfile
+  `slowloris_defense_advanced_score`, `slowloris_defense_advanced_fused_p`,
+  `slowloris_defense_advanced_severity`, …) for a node_exporter textfile
   collector.
 
 When only `--report-html`/`--report-prometheus` are given (no `--report`), the

@@ -7,8 +7,11 @@ import json
 import pytest
 from click.testing import CliRunner
 
+import defense
 from defense import (
     AdvancedConfig,
+    AdvancedFinding,
+    AdvancedReport,
     AttackType,
     ConnectionSample,
     DetectorConfig,
@@ -19,6 +22,7 @@ from defense import (
     Verdict,
     advanced_report_to_dict,
     audit_config,
+    benchmark_advanced,
     cli,
     detect,
     detect_advanced,
@@ -329,6 +333,9 @@ def test_advanced_mad_flags_multi_feature_shift_but_not_stable_load() -> None:
     assert mad.subject == "11.1.1.1"
     assert len(mad.detail["features"]) >= 2  # type: ignore[arg-type]
     assert report.attack_detected
+    assert report.fused_p_value < 0.05
+    assert report.severity in ("medium", "high", "critical")
+    assert report.tracked_ips == 1
     json.dumps(advanced_report_to_dict(report))
 
 
@@ -345,6 +352,17 @@ def test_advanced_entropy_flags_cross_prefix_burst_only() -> None:
 
     same_prefix = [_conn(f"10.0.0.{i}") for i in range(1, 7)]
     assert not detect_advanced(snapshots + [same_prefix]).attack_detected
+
+    two_prefixes = [_conn(f"10.{i % 2}.0.{i}") for i in range(1, 6)]
+    narrow = detect_advanced(snapshots + [two_prefixes])
+    assert not any(f.method == "entropy" for f in narrow.findings)
+    assert not narrow.attack_detected
+
+    widened = detect_advanced(
+        snapshots + [two_prefixes],
+        AdvancedConfig(min_distinct_prefixes=2),
+    )
+    assert any(f.method == "entropy" for f in widened.findings)
 
 
 def test_advanced_timestamp_buckets_are_used() -> None:
@@ -387,6 +405,165 @@ def test_advanced_config_rejects_bad_values() -> None:
         AdvancedConfig(entropy_threshold=1.5)
     with pytest.raises(ValueError, match="persist"):
         AdvancedConfig(persist=1)
+    with pytest.raises(ValueError, match="max_tracked_ips"):
+        AdvancedConfig(max_tracked_ips=0)
+    with pytest.raises(ValueError, match="history_ttl_seconds"):
+        AdvancedConfig(history_ttl_seconds=0)
+    with pytest.raises(ValueError, match="alert_p_threshold"):
+        AdvancedConfig(alert_p_threshold=0)
+
+
+def test_advanced_attack_detected_uses_fused_p_not_finding_count() -> None:
+    weak = AdvancedReport(
+        1,
+        [
+            AdvancedFinding(
+                method="hmm", subject="snapshots:0-2", snapshot=0, detail={}, p_value=0.2
+            )
+        ],
+        [],
+        fused_p_value=0.2,
+        severity="ok",
+    )
+    assert weak.findings
+    assert not weak.attack_detected
+
+    strong = AdvancedReport(
+        1,
+        [],
+        [],
+        fused_p_value=0.01,
+        severity="high",
+    )
+    assert strong.attack_detected
+
+
+def test_advanced_state_is_bounded_and_expires() -> None:
+    many = [[_conn(f"30.{i}.0.1")] for i in range(1, 9)]
+    capped = detect_advanced(many, AdvancedConfig(max_tracked_ips=3))
+    assert capped.tracked_ips == 3
+
+    old = [[_conn("31.0.0.1", timestamp=float(i))] for i in range(1, 6)]
+    fresh = [[_conn("31.0.0.1", timestamp=100.0)]]
+    report = detect_advanced(old + fresh, AdvancedConfig(history_ttl_seconds=1))
+    assert report.tracked_ips == 1
+
+
+def test_advanced_fusion_aggregates_layer_evidence() -> None:
+    baseline = [
+        [_conn("40.1.1.1", age_seconds=10, bytes_received=1000, idle_seconds=1) for _ in range(2)]
+        for _ in range(4)
+    ]
+    quiet = detect_advanced(baseline)
+    assert quiet.fused_p_value == 1.0
+    assert quiet.severity == "ok"
+
+    shifted = [
+        _conn("40.1.1.1", age_seconds=60, bytes_received=300, idle_seconds=12) for _ in range(12)
+    ]
+    attack = detect_advanced(baseline + [shifted])
+    assert len(attack.findings) >= 2
+    assert attack.fused_p_value <= max(f.p_value for f in attack.findings)
+    assert attack.severity == "critical"
+
+
+def test_advanced_benchmark_meets_go_no_go_targets() -> None:
+    baseline = [
+        [_conn("50.1.1.1", age_seconds=10, bytes_received=1000, idle_seconds=1) for _ in range(2)]
+        for _ in range(4)
+    ]
+    attack = [
+        _conn("50.1.1.1", age_seconds=60, bytes_received=300, idle_seconds=12) for _ in range(12)
+    ]
+    positives = [(baseline + [attack], True) for _ in range(2)]
+    negative_snapshots = [[_conn("60.0.0.1") for _ in range(2)] for _ in range(5)]
+    negatives = [(negative_snapshots, False) for _ in range(24)]
+    metrics = benchmark_advanced(positives + negatives)
+    assert metrics["pr_auc"] == 1.0
+    assert metrics["false_positives"] == 0
+    assert metrics["fp_per_day"] == 0.0
+    assert metrics["threshold_calibrated"] is True
+    assert metrics["holdout_negatives"] == 12
+    assert metrics["sufficient_negatives"] is True
+    assert isinstance(metrics["alert_p_threshold"], float)
+    assert metrics["meets_target"] is True
+
+    fixed = benchmark_advanced(positives + negatives, alert_p_threshold=0.01)
+    assert fixed["threshold_calibrated"] is False
+    assert fixed["alert_p_threshold"] == 0.01
+    assert fixed["holdout_negatives"] == 24
+    assert fixed["meets_target"] is True
+
+
+def test_advanced_benchmark_rejects_empty_and_in_sample_null() -> None:
+    probe = [[_conn("61.0.0.1") for _ in range(2)]]
+    empty = benchmark_advanced([(probe, True)])
+    assert empty["meets_target"] is False
+    assert empty["fp_per_day"] == 0.0
+    assert empty["sufficient_negatives"] is False
+
+    thin = benchmark_advanced([(probe, True), (probe, False)])
+    assert thin["meets_target"] is False
+    assert thin["sufficient_negatives"] is False
+
+
+def test_advanced_fusion_uses_one_p_per_layer_not_per_finding() -> None:
+    weak = [
+        AdvancedFinding(method=method, subject=f"s{i}", snapshot=i, detail={}, p_value=0.04)
+        for i in range(20)
+        for method in ("mad", "entropy", "hmm")
+    ]
+    fused = defense._fuse_by_layer(weak)
+    assert fused > 0.001
+    assert defense._severity_from_p(fused) != "critical"
+    assert len(weak) == 60
+    assert defense._fuse_by_layer(weak[:20]) == pytest.approx(fused)  # method mix unchanged
+
+
+def test_advanced_benchmark_fp_counted_at_alert_threshold(monkeypatch) -> None:
+    reports = iter(
+        [
+            AdvancedReport(1, [], [], fused_p_value=0.001, severity="high"),
+            AdvancedReport(1, [], [], fused_p_value=0.2, severity="ok"),
+        ]
+    )
+    monkeypatch.setattr(defense, "detect_advanced", lambda snapshots, config=None: next(reports))
+    metrics = benchmark_advanced([([], True), ([], False)], alert_p_threshold=0.05)
+    assert metrics["false_positives"] == 0
+    assert metrics["fp_per_day"] == 0.0
+    assert metrics["meets_target"] is False  # one negative cannot validate FP/day
+    assert metrics["sufficient_negatives"] is False
+
+
+def test_advanced_timestamp_guard_rejects_regression_and_jumps() -> None:
+    regress = [
+        [_conn("70.0.0.1", timestamp=10.0)],
+        [_conn("70.0.0.1", timestamp=5.0)],
+        [_conn("70.0.0.1", timestamp=6.0)],
+    ]
+    report = detect_advanced(regress, AdvancedConfig(history_ttl_seconds=1))
+    assert report.timestamp_guard_triggers == 2
+    assert report.tracked_ips == 1
+
+    jump = [
+        [_conn("71.0.0.1", timestamp=10.0)],
+        [_conn("71.0.0.1", timestamp=1000.0)],
+    ]
+    assert (
+        detect_advanced(jump, AdvancedConfig(history_ttl_seconds=1)).timestamp_guard_triggers == 1
+    )
+
+
+def test_advanced_stale_sample_keeps_real_timestamp_buckets() -> None:
+    snapshots = [[_conn("90.0.0.1", timestamp=1000.0 + i)] for i in range(4)]
+    burst = [_conn(f"91.{i}.0.1", timestamp=1004.0) for i in range(1, 7)]
+    burst.append(_conn("92.0.0.1", timestamp=5.0))
+
+    report = detect_advanced(snapshots + [burst], AdvancedConfig(history_ttl_seconds=100))
+    assert report.timestamp_guard_triggers == 1
+    entropy = next(f for f in report.findings if f.method == "entropy")
+    assert entropy.subject == "bucket:1004"
+    assert entropy.detail["new_sources"] == 6  # type: ignore[arg-type]
 
 
 def test_advanced_renderers_and_cli_wiring(tmp_path) -> None:
@@ -421,27 +598,81 @@ def test_advanced_renderers_and_cli_wiring(tmp_path) -> None:
             "2",
             "--min-new-sources",
             "3",
+            "--min-distinct-prefixes",
+            "4",
             "--entropy-threshold",
             "0.7",
             "--stay",
             "0.8",
             "--persist",
             "0.85",
+            "--max-tracked-ips",
+            "50",
+            "--history-ttl-seconds",
+            "120",
+            "--alert-p-threshold",
+            "0.04",
         ],
     )
     assert result.exit_code == 1
     payload = json.loads((tmp_path / "advanced.json").read_text())
     assert payload["attack_detected"] is True
+    assert payload["alert_p_threshold"] == 0.04
+    assert payload["timestamp_guard_triggers"] == 0
     assert "slowloris_defense_advanced_score" in (tmp_path / "advanced.prom").read_text()
     assert "13.1.1.1" in (tmp_path / "advanced.html").read_text()
+
+
+def test_advanced_cli_accepts_calibrated_threshold_file(tmp_path) -> None:
+    baseline = {
+        "client_ip": "15.1.1.1",
+        "age_seconds": 10,
+        "bytes_received": 1000,
+        "request_complete": False,
+        "idle_seconds": 1,
+    }
+    raw = [[baseline for _ in range(2)] for _ in range(4)]
+    raw.append([{**baseline, "age_seconds": 60, "bytes_received": 300} for _ in range(12)])
+    input_path = tmp_path / "advanced-input.json"
+    input_path.write_text(json.dumps(raw))
+    calibration = tmp_path / "benchmark.json"
+    calibration.write_text(json.dumps({"alert_p_threshold": 0.04}))
+
+    result = CliRunner().invoke(
+        cli,
+        [
+            "detect-advanced",
+            "--input",
+            str(input_path),
+            "--report",
+            str(tmp_path / "advanced.json"),
+            "--calibrated-threshold",
+            str(calibration),
+        ],
+    )
+    assert result.exit_code == 1
+    payload = json.loads((tmp_path / "advanced.json").read_text())
+    assert payload["attack_detected"] is True
+    assert payload["alert_p_threshold"] == 0.04
+    assert payload["severity"] in ("medium", "high", "critical")
 
 
 def test_advanced_prometheus_pairs_help_and_type() -> None:
     report = detect_advanced([[_conn("14.1.1.1") for _ in range(2)] for _ in range(4)])
     prometheus = render_advanced_prometheus(report)
-    for metric in ("snapshots", "attack_detected", "findings", "score"):
+    metric_types = {
+        "snapshots": "gauge",
+        "attack_detected": "gauge",
+        "findings": "gauge",
+        "score": "gauge",
+        "fused_p": "gauge",
+        "severity": "gauge",
+        "alert_p_threshold": "gauge",
+        "timestamp_guard": "counter",
+    }
+    for metric, metric_type in metric_types.items():
         assert f"# HELP slowloris_defense_advanced_{metric}" in prometheus
-        assert f"# TYPE slowloris_defense_advanced_{metric} gauge" in prometheus
+        assert f"# TYPE slowloris_defense_advanced_{metric} {metric_type}" in prometheus
     assert 'class="critical"' not in render_advanced_html(report)
 
 
