@@ -279,11 +279,12 @@ arrival distribution:
   `threshold/5`, `threshold`). Per-IP history is capped at
   `--max-tracked-ips` (default `10000`) and entries expire after
   `--history-ttl-seconds` (default `1800`) of pseudo-time, so a long-running
-  collector does not grow without limit. A backward or forward timestamp jump
-  beyond the TTL is clamped to the previous trusted time and counted as
-  `timestamp_guard_triggers`; the offending sample is clamped individually, so
-  the rest of that snapshot keeps its real time buckets. The alert and exit
-  code use `fused_p_value < --alert-p-threshold` (default `0.05`), not finding
+  collector does not grow without limit. A backward jump is held at the last
+  trusted time; a forward jump beyond the TTL re-anchors to the newest timestamp
+  instead of freezing time, so TTL expiry keeps working. Both increment
+  `timestamp_guard_triggers`. Per-sample outliers are clamped around the anchor
+  (a stale sample keeps its older bucket), so the rest of that snapshot keeps
+  its real time buckets. The alert and exit code use `fused_p_value < --alert-p-threshold` (default `0.05`), not finding
   count. `--calibrated-threshold <benchmark.json>` injects the calibrated
   `alert_p_threshold` from a `benchmark_advanced` report into the decision and
   renderer instead of relying on the config default.
@@ -310,20 +311,28 @@ transient spikes produce no findings. The Prometheus text output adds
 `slowloris_defense_advanced_timestamp_guard` (counter), and the HTML report
 shows the fused p, threshold, severity and tracked-IP count.
 
-`benchmark_advanced(labelled_snapshots, alert_p_threshold=None, min_negatives=24)`
-is the go/no-go gate. It computes a step-function PR-AUC from fused scores
-(`-log10(fused_p)`). Positive label means attack active **and** a legitimate
-probe fails or exceeds 5s for at least 10s; negative label means a flash crowd
-at roughly 10x normal volume with no attack and a healthy probe. The detector
-is a passive observer of connection metadata — it never sees `down` directly;
-each negative fixture represents one hour at 10k connections. FP/day is counted
-at the alert threshold (`p < threshold`) on **held-out** negatives: with
-`alert_p_threshold=None`, half the negatives calibrate the threshold and the
-other half measure FP; an explicit float skips fitting so all negatives are
-held out. `meets_target` needs at least one positive, `negatives >= min_negatives`
-(24 = one full day of negatives), `pr_auc >= 0.95` and
-`fp_per_day <= target_fp_per_day`; the JSON also reports `holdout_negatives`
-and `sufficient_negatives` so a zero-FP result from an empty null cannot pass.
+`benchmark_advanced(labelled_snapshots, alert_p_threshold=None, min_negatives=48,
+min_negative_connections=10000, flash_crowd_multiplier=10)` is the go/no-go gate.
+Each fixture is `(snapshots, is_attack, probe_failed)`; empty fixtures, missing
+or contradictory probe evidence, negatives below `min_negative_connections`,
+and negatives below `flash_crowd_multiplier` times the largest positive volume
+are rejected. It computes a tie-grouped step-function PR-AUC from fused scores
+(`-log10(fused_p)`, no 1e-12 clip before ranking), so fixture order cannot flip
+the score for equal p-values. Positive label means attack active **and** a
+legitimate probe fails or exceeds 5s for at least 10s; negative label means a
+flash crowd at roughly 10x normal volume with no attack and a healthy probe.
+The detector is a passive observer of connection metadata — it never sees
+`down` directly; each negative fixture represents one hour at 10k connections.
+FP/day is counted at the alert threshold (`p < threshold`) on **held-out**
+negatives: with `alert_p_threshold=None`, half the negatives calibrate the
+threshold and the other half measure FP; an explicit float skips fitting so all
+negatives are held out. `min_negatives=48` leaves a 24-hour holdout.
+`meets_target` needs at least one positive, `negatives >= min_negatives`,
+`pr_auc >= 0.95` and `fp_per_day <= target_fp_per_day`; the JSON also reports
+`holdout_negatives` and `sufficient_negatives` so a zero-FP result from an
+empty null cannot pass. Because zero FP in 24 hours still has a Wilson upper
+bound above 1/day, the report also includes `fp_upper_bound_per_day` and
+`upper_bound_meets_target`; the point-estimate gate alone is optimistic.
 `--calibrated-threshold` feeds the returned `alert_p_threshold` back into
 `detect-advanced`. In-sample calibration is optimistic, and Fisher's
 independence assumption is still unvalidated: calibrated thresholds fix the

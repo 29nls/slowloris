@@ -14,25 +14,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   features, resists outliers); a source-entropy channel that buckets newly seen
   IPs by timestamp and scores how widely they spread over subnet prefixes; and
   a two-state HMM over the mean robust z-score that distinguishes a sustained
-  regime change from a single spike. Tuned via `--z-threshold`, `--mad-floor`,
+  regime change from a single spike (duration contribution capped at 3 samples
+  so a long weak regime cannot become `critical`). Tuned via `--z-threshold`, `--mad-floor`,
   `--bucket-seconds`, `--min-new-sources`, `--min-distinct-prefixes`,
   `--entropy-threshold`, `--stay`, `--persist`, `--max-tracked-ips`,
   `--history-ttl-seconds`, `--alert-p-threshold` and `--calibrated-threshold`.
   New JSON fields: findings `p_value`, report `fused_p_value`, `severity`,
   `tracked_ips`, `alert_p_threshold`, `timestamp_guard_triggers`; benchmark
-  fields `holdout_negatives` and `sufficient_negatives`. `--report-html` and
+  fields `holdout_negatives`, `sufficient_negatives`, `fp_upper_bound_per_day`
+  and `upper_bound_meets_target`. `--report-html` and
   `--report-prometheus` emit `slowloris_defense_advanced_*` artifacts including
   `fused_p` and `severity`.
-  `benchmark_advanced()` is the go/no-go gate: step-function PR-AUC and FP/day
-  from labelled snapshots, with `meets_target` at PR-AUC ≥ 0.95 and FP/day ≤ 1.
+  `benchmark_advanced()` is the go/no-go gate: tie-grouped step-function PR-AUC
+  and FP/day from labelled snapshots, with `meets_target` at PR-AUC ≥ 0.95 and
+  FP/day ≤ 1. Fixtures carry `probe_failed` evidence; empty fixtures, negatives
+  below 10k connections or below 10x the largest positive volume are rejected.
+  `min_negatives` defaults to 48, leaving a 24-hour holdout; the Wilson bound
+  on FP/day is reported because a zero-FP holdout still has an upper bound.
   FP is counted at the alert threshold (`p < threshold`), not at `score > 0`;
   `target_fp_per_day` and an optional empirical-null threshold calibration keep
   the decision consistent with the alert rule.
 - **Unified alert decision and timestamp guard.** `attack_detected`, CLI exit
   code and Prometheus `attack_detected` now use
   `fused_p_value < --alert-p-threshold` (default `0.05`), not layer finding
-  count. Backward timestamps or forward jumps beyond `--history-ttl-seconds`
-  clamp to the last trusted time and increment `timestamp_guard_triggers`.
+  count. A backward timestamp is held at the last trusted time; a forward jump
+  beyond `--history-ttl-seconds` re-anchors to the newest timestamp so TTL
+  expiry keeps working. Per-sample outliers are clamped around the anchor. Both
+  snapshot-level guards increment `timestamp_guard_triggers`.
   New JSON fields `alert_p_threshold` / `timestamp_guard_triggers` and metrics
   `slowloris_defense_advanced_alert_p_threshold` /
   `slowloris_defense_advanced_timestamp_guard` make the rule observable.

@@ -398,6 +398,24 @@ def test_advanced_hmm_flags_sustained_regime_but_not_transient_spike() -> None:
     assert sustained.attack_detected
 
 
+def test_advanced_hmm_duration_does_not_make_weak_regime_critical(monkeypatch) -> None:
+    monkeypatch.setattr(
+        defense,
+        "_viterbi_states",
+        lambda observations, config: [1] * len(observations),
+    )
+    monkeypatch.setattr(defense, "_mad_z", lambda value, history, floor: 1.5)
+    snapshots = [[_conn("13.2.1.1")] for _ in range(14)]
+    report = detect_advanced(snapshots)
+    hmm = next(f for f in report.findings if f.method == "hmm")
+    assert hmm.detail["peak_z"] == 1.5
+    assert hmm.detail["start"] == 0
+    assert hmm.detail["end"] == 13
+    assert hmm.p_value > 0.05
+    assert report.severity == "ok"
+    assert not report.attack_detected
+
+
 def test_advanced_config_rejects_bad_values() -> None:
     with pytest.raises(ValueError, match="bucket_seconds"):
         AdvancedConfig(bucket_seconds=0)
@@ -475,36 +493,62 @@ def test_advanced_benchmark_meets_go_no_go_targets() -> None:
     attack = [
         _conn("50.1.1.1", age_seconds=60, bytes_received=300, idle_seconds=12) for _ in range(12)
     ]
-    positives = [(baseline + [attack], True) for _ in range(2)]
-    negative_snapshots = [[_conn("60.0.0.1") for _ in range(2)] for _ in range(5)]
-    negatives = [(negative_snapshots, False) for _ in range(24)]
-    metrics = benchmark_advanced(positives + negatives)
+    positives = [(baseline + [attack], True, True) for _ in range(2)]
+    negative_snapshots = [[_conn("60.0.0.1") for _ in range(20)] for _ in range(12)]
+    negatives = [(negative_snapshots, False, False) for _ in range(48)]
+    metrics = benchmark_advanced(positives + negatives, min_negative_connections=10)
     assert metrics["pr_auc"] == 1.0
     assert metrics["false_positives"] == 0
     assert metrics["fp_per_day"] == 0.0
     assert metrics["threshold_calibrated"] is True
-    assert metrics["holdout_negatives"] == 12
+    assert metrics["holdout_negatives"] == 24
     assert metrics["sufficient_negatives"] is True
     assert isinstance(metrics["alert_p_threshold"], float)
     assert metrics["meets_target"] is True
+    upper_bound = metrics["fp_upper_bound_per_day"]
+    assert isinstance(upper_bound, float)
+    # 0/24 holdout hours still has a Wilson bound above the 1/day target.
+    assert upper_bound > 1.0
+    assert metrics["upper_bound_meets_target"] is False
 
-    fixed = benchmark_advanced(positives + negatives, alert_p_threshold=0.01)
+    fixed = benchmark_advanced(
+        positives + negatives, alert_p_threshold=0.01, min_negative_connections=10
+    )
     assert fixed["threshold_calibrated"] is False
     assert fixed["alert_p_threshold"] == 0.01
-    assert fixed["holdout_negatives"] == 24
+    assert fixed["holdout_negatives"] == 48
     assert fixed["meets_target"] is True
 
 
-def test_advanced_benchmark_rejects_empty_and_in_sample_null() -> None:
+def test_advanced_benchmark_rejects_unlabelled_and_empty_fixtures() -> None:
     probe = [[_conn("61.0.0.1") for _ in range(2)]]
-    empty = benchmark_advanced([(probe, True)])
-    assert empty["meets_target"] is False
-    assert empty["fp_per_day"] == 0.0
-    assert empty["sufficient_negatives"] is False
+    single = benchmark_advanced([(probe, True, True)])
+    assert single["meets_target"] is False
+    assert single["fp_per_day"] == 0.0
+    assert single["sufficient_negatives"] is False
 
-    thin = benchmark_advanced([(probe, True), (probe, False)])
+    thin = benchmark_advanced(
+        [(probe, True, True), (probe, False, False)],
+        min_negative_connections=1,
+        flash_crowd_multiplier=1,
+    )
     assert thin["meets_target"] is False
     assert thin["sufficient_negatives"] is False
+
+    with pytest.raises(ValueError, match="no connections"):
+        benchmark_advanced([([], True, True)])
+    with pytest.raises(ValueError, match="probe_failed"):
+        benchmark_advanced([(probe, True)])
+    with pytest.raises(ValueError, match="contradicts"):
+        benchmark_advanced([(probe, True, False)])
+    with pytest.raises(ValueError, match="min_negative_connections"):
+        benchmark_advanced([(probe, True, True), (probe, False, False)])
+    with pytest.raises(ValueError, match="flash-crowd"):
+        benchmark_advanced([(probe, True, True), (probe, False, False)], min_negative_connections=1)
+    with pytest.raises(ValueError, match="min_negative_connections"):
+        benchmark_advanced([], min_negative_connections=0)
+    with pytest.raises(ValueError, match="flash_crowd_multiplier"):
+        benchmark_advanced([], flash_crowd_multiplier=0)
 
 
 def test_advanced_fusion_uses_one_p_per_layer_not_per_finding() -> None:
@@ -528,7 +572,13 @@ def test_advanced_benchmark_fp_counted_at_alert_threshold(monkeypatch) -> None:
         ]
     )
     monkeypatch.setattr(defense, "detect_advanced", lambda snapshots, config=None: next(reports))
-    metrics = benchmark_advanced([([], True), ([], False)], alert_p_threshold=0.05)
+    probe = [[_conn("62.0.0.1") for _ in range(2)]]
+    metrics = benchmark_advanced(
+        [(probe, True, True), (probe, False, False)],
+        alert_p_threshold=0.05,
+        min_negative_connections=1,
+        flash_crowd_multiplier=1,
+    )
     assert metrics["false_positives"] == 0
     assert metrics["fp_per_day"] == 0.0
     assert metrics["meets_target"] is False  # one negative cannot validate FP/day
@@ -554,16 +604,33 @@ def test_advanced_timestamp_guard_rejects_regression_and_jumps() -> None:
     )
 
 
+def test_advanced_forward_resync_keeps_ttl_and_real_buckets() -> None:
+    old = [[_conn("81.0.0.1", timestamp=float(i))] for i in range(1, 4)]
+    burst = [_conn(f"82.{i}.0.1", timestamp=5000.0) for i in range(1, 7)]
+    report = detect_advanced(old + [burst], AdvancedConfig(history_ttl_seconds=10))
+    assert report.timestamp_guard_triggers == 1
+    entropy = next(f for f in report.findings if f.method == "entropy")
+    assert entropy.subject == "bucket:5000"
+    assert report.tracked_ips == 6  # stale 81.0.0.1 expired, six new IPs tracked
+
+
 def test_advanced_stale_sample_keeps_real_timestamp_buckets() -> None:
     snapshots = [[_conn("90.0.0.1", timestamp=1000.0 + i)] for i in range(4)]
     burst = [_conn(f"91.{i}.0.1", timestamp=1004.0) for i in range(1, 7)]
     burst.append(_conn("92.0.0.1", timestamp=5.0))
 
     report = detect_advanced(snapshots + [burst], AdvancedConfig(history_ttl_seconds=100))
-    assert report.timestamp_guard_triggers == 1
+    assert report.timestamp_guard_triggers == 0  # median anchor absorbs the stale sample
     entropy = next(f for f in report.findings if f.method == "entropy")
     assert entropy.subject == "bucket:1004"
     assert entropy.detail["new_sources"] == 6  # type: ignore[arg-type]
+
+
+def test_advanced_pr_auc_is_order_invariant_for_ties() -> None:
+    tied_ab = defense._pr_auc([0, 1], [12.0, 12.0])
+    tied_ba = defense._pr_auc([1, 0], [12.0, 12.0])
+    assert tied_ab == tied_ba == pytest.approx(0.5)
+    assert defense._pr_auc([1, 0], [3.0, 1.0]) == 1.0
 
 
 def test_advanced_renderers_and_cli_wiring(tmp_path) -> None:

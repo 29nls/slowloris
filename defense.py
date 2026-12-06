@@ -25,6 +25,7 @@ import math
 import re
 import statistics
 import sys
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field, replace
 from enum import Enum
 from html import escape
@@ -833,12 +834,16 @@ def detect_advanced(
     for index, snapshot in enumerate(snapshots):
         timestamps = [s.timestamp for s in snapshot if s.timestamp > 0]
         has_timestamps = bool(timestamps)
-        candidate = min(timestamps) if has_timestamps else float(index)
-        if previous_now is not None and (
-            candidate < previous_now or candidate > previous_now + config.history_ttl_seconds
-        ):
-            candidate = previous_now
-            guard_triggers += 1
+        candidate = statistics.median(timestamps) if has_timestamps else float(index)
+        if previous_now is not None:
+            if candidate < previous_now:
+                candidate = previous_now
+                guard_triggers += 1
+            elif candidate > previous_now + config.history_ttl_seconds:
+                # Legitimate clock resync: re-anchor forward instead of freezing
+                # time, otherwise TTL expiry stalls and entropy dies.
+                candidate = max(timestamps)
+                guard_triggers += 1
         now = candidate
         previous_now = now
         expired = [
@@ -882,7 +887,10 @@ def detect_advanced(
         buckets: dict[int, list[ConnectionSample]] = {}
         for sample in snapshot:
             stamp = sample.timestamp if sample.timestamp > 0 else now
-            if stamp < now or stamp > now + config.history_ttl_seconds:
+            if stamp < now - config.history_ttl_seconds:
+                # A stale outlier gets its old bucket, not the live one.
+                stamp = now - config.history_ttl_seconds
+            elif stamp > now + config.history_ttl_seconds:
                 stamp = now
             key = int(stamp // config.bucket_seconds) if has_timestamps else index
             buckets.setdefault(key, []).append(sample)
@@ -939,7 +947,10 @@ def detect_advanced(
         run = observations[start : end + 1]
         if max(run) >= config.z_threshold / 2:
             peak = max(run)
-            ratio = (peak / config.z_threshold) * (len(run) / 3.0)
+            # Duration is corroboration, not a seventh unit of evidence: capping
+            # the multiplier keeps a long, weak regime from becoming critical.
+            # ponytail: constant cap; expose --hmm-duration-cap if tuning is needed.
+            ratio = (peak / config.z_threshold) * min(1.0, len(run) / 3.0)
             findings.append(
                 AdvancedFinding(
                     method="hmm",
@@ -986,7 +997,11 @@ def advanced_report_to_dict(report: AdvancedReport) -> dict[str, object]:
 
 
 def _pr_auc(labels: list[int], scores: list[float]) -> float:
-    """Step-function area under the precision-recall curve."""
+    """Step-function AP with tied scores evaluated as one group.
+
+    Averaging tied ranks makes the number independent of fixture order; the old
+    implementation let two equal scores score 0.5 or 1.0 depending on input.
+    """
     positives = sum(labels)
     if positives == 0:
         return 0.0
@@ -994,24 +1009,45 @@ def _pr_auc(labels: list[int], scores: list[float]) -> float:
     tp = fp = 0
     previous_recall = 0.0
     area = 0.0
-    for i in order:
-        if labels[i]:
-            tp += 1
-        else:
-            fp += 1
+    start = 0
+    while start < len(order):
+        end = start + 1
+        while end < len(order) and scores[order[end]] == scores[order[start]]:
+            end += 1
+        group = order[start:end]
+        tp += sum(labels[i] for i in group)
+        fp += len(group) - sum(labels[i] for i in group)
         recall = tp / positives
         precision = tp / (tp + fp)
         area += (recall - previous_recall) * precision
         previous_recall = recall
+        start = end
     return area
 
 
+def _fp_upper_bound_per_day(false_positives: int, hours: int) -> float:
+    """Wilson 95% upper bound on FP/day; degenerates to rule-of-three at zero."""
+    if hours <= 0:
+        return float("inf")
+    n = float(hours)
+    z = 1.96
+    p = false_positives / n
+    denominator = 1 + z * z / n
+    centre = (p + z * z / (2 * n)) / denominator
+    margin = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denominator
+    return min(1.0, centre + margin) * 24
+
+
 def benchmark_advanced(
-    labelled_snapshots: list[tuple[list[list[ConnectionSample]], bool]],
+    labelled_snapshots: Sequence[
+        tuple[list[list[ConnectionSample]], bool] | tuple[list[list[ConnectionSample]], bool, bool]
+    ],
     config: AdvancedConfig | None = None,
     alert_p_threshold: float | None = None,
     target_fp_per_day: float = 1.0,
-    min_negatives: int = 24,
+    min_negatives: int = 48,
+    min_negative_connections: int = 10_000,
+    flash_crowd_multiplier: float = 10.0,
 ) -> dict[str, object]:
     """Score labelled fixtures and calibrate the alert threshold.
 
@@ -1021,26 +1057,59 @@ def benchmark_advanced(
     connection metadata; it never observes ``down`` directly. Each negative
     fixture represents one hour at 10k connections.
 
-    With ``alert_p_threshold=None`` the threshold is calibrated from half the
-    negative fixtures (empirical null) to satisfy ``target_fp_per_day``; FP is
-    counted only on the untouched half. This calibrates the decision cut, not
-    the Fisher independence assumption used to rank windows, so in-sample FP
-    numbers are optimistic. ``meets_target`` also needs at least one positive
-    and ``min_negatives`` negatives (default 24, one fixture = one hour): a
-    zero-FP rate from an empty or in-sample null is not validation.
+    A fixture is ``(snapshots, is_attack, probe_failed)``; the third element is
+    required. Empty fixtures, contradictory probe evidence, negatives below
+    ``min_negative_connections`` and negatives below
+    ``flash_crowd_multiplier`` times the largest positive volume are rejected.
+
+    With ``alert_p_threshold=None`` the threshold is fitted on half the
+    negative fixtures (empirical null) and FP is counted only on the untouched
+    half, so ``min_negatives`` must be large enough to leave a useful holdout.
+    This calibrates the decision cut, not the Fisher independence assumption.
+    ``meets_target`` uses the point FP rate; ``fp_upper_bound_per_day`` reports
+    the Wilson bound, which is the honest number for a zero-FP claim.
     """
     if target_fp_per_day < 0:
         raise ValueError("target_fp_per_day must be non-negative")
     if min_negatives < 2:
         raise ValueError("min_negatives must be >= 2")
+    if min_negative_connections < 1:
+        raise ValueError("min_negative_connections must be >= 1")
+    if flash_crowd_multiplier < 1:
+        raise ValueError("flash_crowd_multiplier must be >= 1")
+
+    fixtures: list[tuple[list[list[ConnectionSample]], bool, bool, int]] = []
+    for fixture in labelled_snapshots:
+        if len(fixture) == 3:
+            snapshots, is_attack, probe_failed = fixture
+        else:
+            snapshots, is_attack = fixture
+            probe_failed = None
+        if not snapshots or not any(snapshots):
+            raise ValueError("fixture has no connections")
+        if probe_failed is None:
+            raise ValueError("fixture must include probe_failed evidence")
+        if bool(probe_failed) != bool(is_attack):
+            raise ValueError("probe evidence contradicts label")
+        connections = sum(len(snapshot) for snapshot in snapshots)
+        fixtures.append((snapshots, bool(is_attack), bool(probe_failed), connections))
+
+    positive_volume = max((c for _, attacked, _, c in fixtures if attacked), default=0)
+    for _, attacked, _, connections in fixtures:
+        if not attacked:
+            if connections < min_negative_connections:
+                raise ValueError("negative fixture below min_negative_connections")
+            if positive_volume and connections < flash_crowd_multiplier * positive_volume:
+                raise ValueError("negative fixture below flash-crowd volume")
+
     labels: list[int] = []
     p_values: list[float] = []
     scores: list[float] = []
-    for snapshots, is_attack in labelled_snapshots:
+    for snapshots, is_attack, _, _ in fixtures:
         report = detect_advanced(snapshots, config)
         labels.append(int(is_attack))
         p_values.append(report.fused_p_value)
-        scores.append(-math.log10(max(report.fused_p_value, 1e-12)))
+        scores.append(-math.log10(max(report.fused_p_value, 1e-300)))
 
     pr_auc = _pr_auc(labels, scores)
     negatives = labels.count(0)
@@ -1071,6 +1140,7 @@ def benchmark_advanced(
     holdout_negatives = len(holdout_p)
     false_positives = sum(1 for p in holdout_p if p < threshold)
     fp_per_day = false_positives / holdout_negatives * 24 if holdout_negatives else 0.0
+    upper_bound = _fp_upper_bound_per_day(false_positives, holdout_negatives)
     sufficient = positives >= 1 and negatives >= min_negatives and holdout_negatives > 0
     return {
         "samples": len(labels),
@@ -1083,7 +1153,9 @@ def benchmark_advanced(
         "sufficient_negatives": negatives >= min_negatives,
         "false_positives": false_positives,
         "fp_per_day": round(fp_per_day, 6),
+        "fp_upper_bound_per_day": round(upper_bound, 6),
         "meets_target": sufficient and pr_auc >= 0.95 and fp_per_day <= target_fp_per_day,
+        "upper_bound_meets_target": sufficient and upper_bound <= target_fp_per_day,
     }
 
 
