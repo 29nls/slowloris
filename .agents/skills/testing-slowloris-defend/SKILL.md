@@ -42,7 +42,8 @@ JSON/text fixtures in a scratch dir and run the console scripts, asserting on st
     single-prefix burst is not a finding; 5 IPs over 2 prefixes must also
     stay silent.
   - HMM: needs a sustained shift (>=3 consecutive elevated observations);
-    one spike followed by quiet produces no HMM finding.
+    one spike followed by quiet produces no HMM finding. Duration contribution
+    is capped at 3 samples so a long weak regime cannot become `critical`.
 - Check all twelve knobs in one CLI test: `--z-threshold`, `--mad-floor`,
   `--bucket-seconds`, `--min-new-sources`, `--min-distinct-prefixes`,
   `--entropy-threshold`, `--stay`, `--persist`, `--max-tracked-ips`,
@@ -59,15 +60,18 @@ JSON/text fixtures in a scratch dir and run the console scripts, asserting on st
   0.05), not finding count. Benchmark FP/day counts at that same threshold on
   held-out negatives; `benchmark_advanced(..., alert_p_threshold=None)` fits on
   half the negatives and measures FP on the other half, with
-  `min_negatives=24` (one fixture = one hour) and `>=1` positive required for
-  `meets_target`. New benchmark fields `holdout_negatives` and
-  `sufficient_negatives`; a 1-positive/0-negative probe must fail the gate.
+  `min_negatives=48` (one fixture = one hour) and `>=1` positive required for
+  `meets_target`. New benchmark fields `holdout_negatives`,
+  `sufficient_negatives`, `fp_upper_bound_per_day` and
+  `upper_bound_meets_target`; fixtures carry `probe_failed` evidence;
+  empty fixtures, negatives below 10k or 10x the largest positive volume are
+  rejected; PR-AUC is tie-grouped and ranking uses no 1e-12 clip.
   Fisher dependence remains unvalidated.
-- Reject clock skew: backward timestamps or forward jumps beyond
-  `--history-ttl-seconds` clamp to the previous trusted time; assert
-  `timestamp_guard_triggers` on out-of-order snapshots. Clamp the offending
-  sample only: a stale sample must not collapse the whole snapshot to index
-  buckets (a burst at t=1004 with one stale t=5 stays `bucket:1004`).
+- Reject clock skew: backward timestamps are held at the last trusted time; a
+  forward jump beyond `--history-ttl-seconds` re-anchors to the newest timestamp
+  and increments `timestamp_guard_triggers`. Clamp the offending sample only: a
+  stale sample keeps its older bucket (a burst at t=1004 with one stale t=5
+  stays `bucket:1004`).
 - Update `last_seen` only **after** entropy scoring; otherwise the same snapshot's
   IPs count as seen and no entropy finding ever fires.
 - Prometheus renderer must emit paired `# HELP`/`# TYPE` lines for every metric
@@ -75,10 +79,10 @@ JSON/text fixtures in a scratch dir and run the console scripts, asserting on st
   `alert_p_threshold` gauge, `timestamp_guard` counter).
 - `benchmark_advanced()` is a Python API: step-function PR-AUC and FP/day from
   labelled snapshots, `meets_target` at PR-AUC ≥ 0.95, FP/day ≤ 1.0,
-  ≥1 positive and ≥24 negatives with FP measured on held-out negatives. No new
+  ≥1 positive and ≥48 negatives with FP measured on held-out negatives. No new
   Prometheus metrics; keep a synthetic test for it and do not claim real
   flash-crowd validation from fixtures.
-- Last verified run: `179 passed in 3.90s`; `ruff check .` clean;
+- Last verified run: `182 passed in 4.13s`; `ruff check .` clean;
   `ruff format --check .` → `12 files already formatted`;
   `mypy defense.py slowloris.py` clean; `detect-advanced` smoke exit 1 with
   `attack_detected: true`.

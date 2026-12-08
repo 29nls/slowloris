@@ -81,19 +81,19 @@ their JSON shapes, exit semantics, and all earlier tests stay unchanged.
   (strongest MAD / entropy / HMM finding), so subject count is not evidence.
   `benchmark_advanced` counts FP at that threshold on held-out negatives: half
   the negatives calibrate the cut when `alert_p_threshold=None`,
-  `min_negatives=24` is the floor, and `meets_target` also needs ≥1 positive.
+  `min_negatives=48` is the floor, and `meets_target` also needs ≥1 positive.
   `--calibrated-threshold` injects that cut back into `detect-advanced`. PR-AUC
   ranking still uses Fisher, whose independence assumption is unproven for
   MAD/entropy/HMM: calibration fixes the cut, not the layer dependence.
-- Timestamp guard clamps backward steps and forward jumps beyond TTL to the
-  last trusted time per sample; `timestamp_guard_triggers` exposes the count.
-  A stale sample no longer collapses the whole snapshot to index buckets.
+- Timestamp guard clamps backward steps and re-anchors forward jumps beyond TTL
+  to the newest timestamp; `timestamp_guard_triggers` exposes the count. A stale
+  sample keeps its older bucket instead of collapsing the snapshot.
 - Entropy requires `--min-distinct-prefixes` (default 4): two-prefix office/VPN
   traffic stays silent.
 
 ## Verification
 
-Commands and results: `179 passed in 3.90s`; `ruff check .` → `All checks
+Commands and results: `182 passed in 4.13s`; `ruff check .` → `All checks
 passed!`; `ruff format --check .` → `12 files already formatted`;
 `mypy defense.py slowloris.py` → `Success: no issues found in 2 source files`.
 Real CLI smokes: `detect-trend --input scratch/trend-input.json` exited 1 with
